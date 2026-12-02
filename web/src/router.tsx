@@ -15,6 +15,7 @@ import { useAuthStore } from '@/stores/auth'
 const AppLayout = lazy(() => import('@/layouts/AppLayout'))
 const LoginView = lazy(() => import('@/pages/LoginView'))
 const DashboardView = lazy(() => import('@/pages/DashboardView'))
+const ModelCatalogView = lazy(() => import('@/pages/ModelCatalogView'))
 const ApiKeysView = lazy(() => import('@/pages/ApiKeysView'))
 const LogsView = lazy(() => import('@/pages/LogsView'))
 const BillingView = lazy(() => import('@/pages/BillingView'))
@@ -106,6 +107,12 @@ export const routes: RouteObject[] = [
             path: 'dashboard',
             element: (
               <Page title="仪表盘">{withFallback(<DashboardView />)}</Page>
+            ),
+          },
+          {
+            path: 'model-catalog',
+            element: (
+              <Page title="模型列表">{withFallback(<ModelCatalogView />)}</Page>
             ),
           },
           {

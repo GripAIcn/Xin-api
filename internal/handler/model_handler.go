@@ -34,6 +34,18 @@ func NewModelHandler(channelRepo postgresql.ChannelRepo) *ModelHandler {
 	return &ModelHandler{channelRepo: channelRepo}
 }
 
+// ListCatalog 为已登录的控制台用户返回模型及可用倍率。
+func (h *ModelHandler) ListCatalog(c *gin.Context) {
+	items, err := h.channelRepo.ListModelCatalog(c.Request.Context())
+	if err != nil {
+		logger.Error(c.Request.Context(), "list model catalog failed: %v", err)
+		response.AdminFail(c, response.InternalError)
+		return
+	}
+	// 使用指针保留空目录的 data: []，避免统一响应的 omitempty 省略空切片。
+	response.AdminSuccess(c, &items)
+}
+
 // ListModels 返回当前 API Key 可见的全部启用模型（OpenAI 兼容格式）。
 // 权限约定：普通用户与管理员 Key 一致，仅返回启用模型，不区分角色。
 func (h *ModelHandler) ListModels(c *gin.Context) {

@@ -385,6 +385,7 @@ function buildRobotsTxt(): string {
     // 这里再显式 Disallow，避免爬虫反复抓取并生成大量重复空页
     'Disallow: /login',
     'Disallow: /dashboard',
+    'Disallow: /model-catalog',
     'Disallow: /apikeys',
     'Disallow: /logs',
     'Disallow: /billing',

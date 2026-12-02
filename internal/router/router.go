@@ -28,6 +28,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	apiKeyRepo := postgresql.NewApiKeyRepo(db)
 	apiKeyHandler := handler.NewApiKeyHandler(apiKeyRepo)
 	channelRepo := postgresql.NewChannelRepo(db)
+	modelHandler := handler.NewModelHandler(channelRepo)
 	modelPriceRepo := postgresql.NewModelPriceRepo(db)
 	channelHandler := handler.NewChannelHandler(channelRepo, rdb, backup.LedgerID())
 	modelPriceHandler := handler.NewModelPriceHandler(modelPriceRepo)
@@ -83,6 +84,8 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 
 			// 仪表盘统计：所有登录用户可访问，非管理员强制仅统计本人数据
 			protected.GET("/dashboard/stats", dashboardHandler.Stats) // 概览 / 趋势 / 排行
+
+			protected.GET("/model-catalog", modelHandler.ListCatalog)
 
 			// API Key：所有登录用户均可管理，但仓储/业务层按当前用户 user_id 隔离
 			protected.POST("/apikeys", apiKeyHandler.CreateApiKey)        // 分发新 Key
@@ -156,7 +159,6 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 			cfg.Log.RequestBody,
 			cfg.Log.ResponseBody,
 		)
-		modelHandler := handler.NewModelHandler(channelRepo)
 		dataPlane := v1.Group("")
 		dataPlane.Use(middleware.ApiKeyAuth(apiKeyRepo, logRepo, backup.LedgerID()))
 		{

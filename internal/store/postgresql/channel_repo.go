@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -61,6 +62,7 @@ type ChannelRepo interface {
 	ListModelChannelRows(ctx context.Context) ([]model.ModelChannelEntry, error)
 	// ListEnabledModels 查询对外可用的逻辑模型名（模型与渠道均 active 且未软删），按名称去重
 	ListEnabledModels(ctx context.Context) ([]model.EnabledModelInfo, error)
+	ListModelCatalog(ctx context.Context) ([]model.ModelCatalogItem, error)
 }
 
 type channelRepo struct {
@@ -226,6 +228,7 @@ const modelPricingFrom = ` FROM models routed
 
 const routeEnabled = `routed.status = 'active' AND ch.status = 'active'`
 const priceAvailable = `(binding.id IS NULL OR COALESCE(price.status = 'active', false))`
+const effectiveRouteRatio = `CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END`
 const modelRouteFrom = modelPricingFrom + ` WHERE routed.deleted_at IS NULL AND ` + routeEnabled
 
 // ResolveModelRoute 在同一份数据库快照中验证候选渠道并读取映射、倍率和单价。
@@ -241,7 +244,7 @@ func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, na
 	result := r.db.WithContext(ctx).Raw(`
 		SELECT ch.*, routed.upstream_model, binding.id AS binding_id, price.status AS price_status,
 		       price.input_price, price.output_price, price.cached_input_price, price.cache_creation_price,
-		       price.currency, CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
+		       price.currency, `+effectiveRouteRatio+` AS ratio
 		`+modelRouteFrom+` AND routed.channel_id = ? AND routed.name = ? AND `+guard, append([]any{channelID, name}, args...)...).Scan(&row)
 	if result.Error != nil {
 		return nil, result.Error
@@ -404,6 +407,38 @@ func (r *channelRepo) DeleteModelSoftWithBinding(ctx context.Context, channelID,
 }
 
 const routableModelsFrom = modelRouteFrom + ` AND ` + priceAvailable
+
+// ListModelCatalog 与数据面共用可用路由和倍率规则。查询只保留每个模型不同的倍率，
+// 收费路由的有效倍率恒为正数，因此用 0 表示无需计费的配置。
+func (r *channelRepo) ListModelCatalog(ctx context.Context) ([]model.ModelCatalogItem, error) {
+	var rows []struct {
+		Name      string
+		PaidRatio decimal.Decimal
+	}
+	guard, args := ledgerCondition(ctx)
+	err := r.db.WithContext(ctx).Raw(`SELECT DISTINCT routed.name,
+		CASE WHEN binding.id IS NULL OR (price.input_price = 0 AND price.output_price = 0
+			AND price.cached_input_price = 0 AND price.cache_creation_price = 0)
+			THEN 0 ELSE `+effectiveRouteRatio+` END AS paid_ratio
+		`+routableModelsFrom+` AND `+guard+` ORDER BY routed.name, paid_ratio`, args...).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]model.ModelCatalogItem, 0)
+	for _, row := range rows {
+		if len(items) == 0 || items[len(items)-1].ID != row.Name {
+			items = append(items, model.ModelCatalogItem{ID: row.Name, PaidRatios: []string{}})
+		}
+		item := &items[len(items)-1]
+		if row.PaidRatio.IsZero() {
+			item.HasFreeRoute = true
+		} else {
+			item.PaidRatios = append(item.PaidRatios, row.PaidRatio.String())
+		}
+	}
+	return items, nil
+}
 
 // ListRoutableChannelIDs 一次筛出该模型中渠道启用且定价有效的候选；最终转发仍重新读取选中渠道的快照。
 func (r *channelRepo) ListRoutableChannelIDs(ctx context.Context, name string) ([]int64, error) {

@@ -6,6 +6,7 @@ import {
   ChevronsUpDown,
   CircleDollarSign,
   KeyRound,
+  Layers,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -85,6 +86,7 @@ function buildNavGroups(isAdmin: boolean): NavGroup[] {
               { name: '定价管理', path: '/pricing', icon: CircleDollarSign },
             ]
           : []),
+        { name: '模型列表', path: '/model-catalog', icon: Layers },
         { name: 'API Key', path: '/apikeys', icon: KeyRound },
         { name: '使用日志', path: '/logs', icon: ScrollText },
         { name: '账单日志', path: '/billing', icon: ReceiptText },

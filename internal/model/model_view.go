@@ -72,3 +72,10 @@ type EnabledModelInfo struct {
 	Name      string    `gorm:"column:name"`
 	CreatedAt time.Time `gorm:"column:created_at"`
 }
+
+// ModelCatalogItem 只公开用户可调用的模型名和可能采用的计费倍率。
+type ModelCatalogItem struct {
+	ID           string   `json:"id"`
+	PaidRatios   []string `json:"paid_ratios"`
+	HasFreeRoute bool     `json:"has_free_route"`
+}

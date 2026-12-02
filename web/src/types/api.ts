@@ -229,6 +229,12 @@ export interface ModelGroup {
   channels: ModelChannelEntry[]
 }
 
+export interface ModelCatalogItem {
+  id: string
+  paid_ratios: string[]
+  has_free_route: boolean
+}
+
 // === 价格方案 ===
 
 export type ModelPriceStatus = 'active' | 'disabled'
