@@ -37,9 +37,8 @@ func normalizeCurrency(code string) string {
 func (r *exchangeRateRepo) Get(ctx context.Context, fromCurrency, toCurrency string) (*model.ExchangeRate, error) {
 	from := normalizeCurrency(fromCurrency)
 	to := normalizeCurrency(toCurrency)
-	rate, err := gorm.G[model.ExchangeRate](r.db).
-		Where("from_currency = ? AND to_currency = ?", from, to).
-		First(ctx)
+	var rate model.ExchangeRate
+	err := requestRows(ctx, r.db).Where("from_currency = ? AND to_currency = ?", from, to).First(&rate).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil

@@ -43,18 +43,19 @@ end
 `
 
 type DistributedLimiter struct {
-	rdb *redis.Client
+	rdb       *redis.Client
+	keyPrefix string
 }
 
-func NewDistributedLimiter(rdb *redis.Client) *DistributedLimiter {
-	return &DistributedLimiter{rdb: rdb}
+func NewDistributedLimiter(rdb *redis.Client, ledgerID string) *DistributedLimiter {
+	return &DistributedLimiter{rdb: rdb, keyPrefix: "xin:ledger:" + ledgerID + ":limiter:"}
 }
 
 // LimitMiddleware 返回一个 Gin 中间件，进行分布式令牌桶限流。
 // maxTokens：桶容量；refillRate：每秒补充令牌数；reqTokens：每次请求消耗令牌数。
 func (dl *DistributedLimiter) LimitMiddleware(maxTokens, refillRate, reqTokens int) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ok, err := dl.allow(c.Request.Context(), "XinAPI:limiter:global", maxTokens, refillRate, reqTokens)
+		ok, err := dl.allow(c.Request.Context(), dl.keyPrefix+"global", maxTokens, refillRate, reqTokens)
 		if err != nil || !ok {
 			response.DataPlaneError(c, response.RateLimited)
 			return
@@ -68,7 +69,7 @@ func (dl *DistributedLimiter) LimitMiddleware(maxTokens, refillRate, reqTokens i
 // 超限时使用控制面响应契约返回业务码并中断请求。
 func (dl *DistributedLimiter) LoginRateLimit(maxTokens, refillRate, reqTokens int) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		key := "XinAPI:limiter:login:" + c.ClientIP()
+		key := dl.keyPrefix + "login:" + c.ClientIP()
 		ok, err := dl.allow(c.Request.Context(), key, maxTokens, refillRate, reqTokens)
 		if err != nil || !ok {
 			response.AdminFail(c, response.RateLimited)

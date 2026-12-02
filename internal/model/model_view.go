@@ -2,9 +2,25 @@ package model
 
 import "time"
 
+// ModelPricing identifies the price settings the editor originally displayed.
+type ModelPricing struct {
+	ModelPriceID int64   `json:"model_price_id" validate:"gte=0"`
+	Ratio        float64 `json:"ratio" validate:"gt=0,lte=100"`
+}
+
+// EffectiveModelPrice describes the plan chosen by route pricing, including inheritance.
+type EffectiveModelPrice struct {
+	PriceSource          string  `json:"price_source"`
+	EffectivePriceID     *int64  `json:"effective_price_id,omitempty"`
+	EffectivePriceName   *string `json:"effective_price_name,omitempty"`
+	EffectivePriceStatus *string `json:"effective_price_status,omitempty"`
+}
+
 // ModelChannelEntry 「渠道 × 模型」明细行（JOIN 渠道信息），供模型管理页按逻辑模型名聚合展示。
 // 说明：Name 为对外（逻辑）模型名，仅用于上层按名分组，不单独序列化到明细中（分组结果见 ModelGroup.Name）。
 type ModelChannelEntry struct {
+	EffectiveModelPrice `gorm:"embedded"`
+
 	Name            string      `gorm:"column:name" json:"-"`
 	ModelID         int64       `gorm:"column:model_id" json:"model_id"`
 	ChannelID       int64       `gorm:"column:channel_id" json:"channel_id"`
@@ -25,6 +41,8 @@ type ModelChannelEntry struct {
 // ChannelModelView 渠道下的模型明细（LEFT JOIN 价格方案绑定）。
 // 字段与 models 表一致，额外带出当前绑定的 model_price_id / price_name，供渠道管理页展示与编辑预选。
 type ChannelModelView struct {
+	EffectiveModelPrice `gorm:"embedded"`
+
 	ID              int64       `gorm:"column:id" json:"id"`
 	ChannelID       int64       `gorm:"column:channel_id" json:"channel_id"`
 	Name            string      `gorm:"column:name" json:"name"`

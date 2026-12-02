@@ -73,7 +73,7 @@ func TestPostgresInitialSettlementTimeoutRecoversFromRedis(t *testing.T) {
 		t.Fatal(err)
 	}
 	timeout, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-	err := repo.CreateWithBilling(timeout, &entry, &bill, payload)
+	err := repo.CreateWithBilling(WithRequestLedger(timeout, repo.backup.LedgerID()), &entry, &bill, payload)
 	cancel()
 	if err == nil || timeout.Err() != context.DeadlineExceeded {
 		t.Fatalf("expected initial PG write to time out, got %v", err)
@@ -250,7 +250,7 @@ func TestClonedPendingSettlementsKeepTheirOriginalOwner(t *testing.T) {
 	}
 	s := snapshot("foreground")
 	limited, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	err := source.CreateWithBilling(limited, &s.Log, &s.Billing, nil)
+	err := source.CreateWithBilling(WithRequestLedger(limited, source.backup.LedgerID()), &s.Log, &s.Billing, nil)
 	cancel()
 	if err == nil {
 		t.Fatal("foreground debit should have timed out")
@@ -324,7 +324,7 @@ func TestClonedPendingSettlementsKeepTheirOriginalOwner(t *testing.T) {
 
 	// Local traffic still works in the independent copy while foreign and unowned jobs remain intact.
 	local := snapshot("new-request")
-	if err := clone.CreateWithBilling(ctx, &local.Log, &local.Billing, nil); err != nil {
+	if err := clone.CreateWithBilling(WithRequestLedger(ctx, clone.backup.LedgerID()), &local.Log, &local.Billing, nil); err != nil {
 		t.Fatal(err)
 	}
 	checkBalance(clone, "8.75")

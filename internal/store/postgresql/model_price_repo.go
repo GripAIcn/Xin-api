@@ -132,10 +132,17 @@ func (r *modelPriceRepo) Delete(ctx context.Context, id int64) error {
 		if bound != 0 {
 			return ErrPriceInUse
 		}
-		if err := tx.Where("model_price_id = ?", id).Delete(&model.ModelPriceBinding{}).Error; err != nil {
+		// Clean only orphaned references; old writers may have bound a valid model since Count.
+		owners := tx.Model(&model.Model{}).Select("models.id").
+			Joins("JOIN channels ON channels.id = models.channel_id AND channels.deleted_at IS NULL")
+		if err := tx.Where("model_price_id = ? AND model_id NOT IN (?)", id, owners).Delete(&model.ModelPriceBinding{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&plan).Error
+		err := tx.Delete(&plan).Error
+		if errors.Is(err, gorm.ErrForeignKeyViolated) {
+			return ErrPriceInUse
+		}
+		return err
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 

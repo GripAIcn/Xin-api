@@ -42,21 +42,23 @@ type Router interface {
 }
 
 // WeightedRouter 优先级 + 同级加权轮询路由器
-// 1. 过滤排除渠道、权重非正与不健康渠道
+// 1. 过滤排除渠道、权重非正与不兼容协议
 // 2. 取优先级最大的一组渠道
 // 3. 在同优先级内按权重加权轮询
 type WeightedRouter struct {
 	balancer service.ChannelBalancer
-	breaker  service.ChannelBreaker
 }
 
 // NewWeightedRouter 创建加权路由器
-func NewWeightedRouter(balancer service.ChannelBalancer, breaker service.ChannelBreaker) *WeightedRouter {
-	return &WeightedRouter{balancer: balancer, breaker: breaker}
+func NewWeightedRouter(balancer service.ChannelBalancer) *WeightedRouter {
+	return &WeightedRouter{balancer: balancer}
 }
 
 // Route 执行选路；无可用渠道时返回 ErrNoChannel
 func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(req.Channels) == 0 {
 		return nil, ErrNoChannel
 	}
@@ -66,7 +68,7 @@ func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteRes
 		excluded[id] = struct{}{}
 	}
 
-	// 1. 过滤：排除集合 / 权重非正 / 熔断不健康
+	// 1. 候选已批量检查可用性，这里只做内存内的选路。
 	healthy := make([]model.Channel, 0, len(req.Channels))
 	maxPriority := 0
 	hasPriority := false
@@ -80,12 +82,6 @@ func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteRes
 		}
 		if !SupportsProtocol(ch, req.Protocol) {
 			continue
-		}
-		if r.breaker != nil {
-			ok, _ := r.breaker.IsHealthy(ctx, ch.ID)
-			if !ok {
-				continue
-			}
 		}
 		healthy = append(healthy, ch)
 		if !hasPriority || ch.Priority > maxPriority {

@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestGeminiConflictingBudgetAliasesRejectBeforeForwarding(t *testing.T) {
+	for _, raw := range []string{
+		`{"generation_config":{"thinking_config":{"thinking_budget":0}},"generationConfig":{}}`,
+		`{"generationConfig":{"thinking_config":{},"thinkingConfig":{"thinkingBudget":0}}}`,
+		`{"generationConfig":{"thinking_config":{"thinking_budget":0,"thinkingBudget":32}}}`,
+	} {
+		if _, err := (&geminiCodec{}).NormalizeRequest([]byte(raw), NormalizeOptions{PathModel: "test"}); err == nil {
+			t.Errorf("accepted ambiguous configuration: %s", raw)
+		}
+	}
+}
+
 // geminiNormOut Gemini 归一化断言结构
 type geminiNormOut struct {
 	Model    string `json:"model"`

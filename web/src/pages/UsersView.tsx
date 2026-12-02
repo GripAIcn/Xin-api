@@ -53,7 +53,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { formatDate } from '@/lib/format'
-import { pendingRecharges, watchPendingRecharges, useUsersStore } from '@/stores/users'
+import { lastConfirmedRecharge, pendingRecharges, watchPendingRecharges, useUsersStore } from '@/stores/users'
 import type { User } from '@/types/api'
 
 const createUserSchema = z.object({
@@ -114,14 +114,11 @@ export default function UsersView() {
   const [rechargeTarget, setRechargeTarget] = useState<User | null>(null)
   const [rechargeSubmitting, setRechargeSubmitting] = useState(false)
   const rechargeInFlight = useRef(false)
+  const lastConfirmed = useRef<string | null>(null)
   const [pending, setPending] = useState<ReturnType<typeof pendingRecharges>>([])
   const [acknowledgedPending, setAcknowledgedPending] = useState<string[]>([])
   const showNewRecharge = pending.every((item) => acknowledgedPending.includes(item.operationID))
   const rechargeTargetId = rechargeTarget?.id
-  useEffect(() => {
-    if (rechargeTargetId === undefined) return
-    return watchPendingRecharges(rechargeTargetId, setPending)
-  }, [rechargeTargetId])
   const rechargeUser = users.find((user) => user.id === rechargeTarget?.id)
 
   const [resetTarget, setResetTarget] = useState<User | null>(null)
@@ -136,6 +133,18 @@ export default function UsersView() {
     resolver: zodResolver(rechargeSchema),
     defaultValues: { amount: 0 },
   })
+
+  const resetRecharge = rechargeForm.reset
+  useEffect(() => {
+    if (rechargeTargetId === undefined) return
+    return watchPendingRecharges(rechargeTargetId, setPending, (operationID) => {
+      if (operationID === lastConfirmed.current) return
+      lastConfirmed.current = operationID
+      resetRecharge({ amount: 0 })
+      setAcknowledgedPending([])
+      toast.info('另一页签已确认充值，余额已更新')
+    }, lastConfirmed.current)
+  }, [rechargeTargetId, resetRecharge])
 
   const resetForm = useForm<ResetPasswordValues>({
     resolver: zodResolver(resetPasswordSchema),
@@ -179,6 +188,7 @@ export default function UsersView() {
 
   const openRecharge = (row: User) => {
     rechargeForm.reset({ amount: 0 })
+    lastConfirmed.current = lastConfirmedRecharge(row.id)
     const saved = pendingRecharges(row.id)
     setPending(saved)
     setAcknowledgedPending([])
@@ -190,7 +200,7 @@ export default function UsersView() {
     rechargeInFlight.current = true
     setRechargeSubmitting(true)
     try {
-      await recharge(rechargeTarget.id, amount, { retryOperationID, acknowledgedPending })
+      await recharge(rechargeTarget.id, amount, { retryOperationID, acknowledgedPending, lastConfirmed: lastConfirmed.current })
       toast.success(retryOperationID ? '已确认这笔充值' : '充值成功')
       setRechargeTarget(null)
     } catch (e) {
@@ -214,8 +224,11 @@ export default function UsersView() {
       const saved = pendingRecharges(rechargeTarget.id)
       setPending(saved)
       setAcknowledgedPending([])
-      if (posted) toast.success('这笔充值已入账')
-      else toast.info('暂未查到入账记录，可用原单号重试')
+      if (posted) {
+        lastConfirmed.current = operationID
+        resetRecharge({ amount: 0 })
+        toast.success('这笔充值已入账')
+      } else toast.info('暂未查到入账记录，可用原单号重试')
     } catch (e) {
       toast.error((e as Error)?.message || '查询充值结果失败')
     } finally {

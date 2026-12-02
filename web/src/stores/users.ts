@@ -59,21 +59,72 @@ export function pendingRecharges(id: number): PendingRecharge[] {
   return readPending(localStorage, id).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
 }
 
-export function watchPendingRecharges(id: number, onChange: (items: PendingRecharge[]) => void) {
+interface RechargeConfirmation {
+  operationID: string
+  balance: number
+}
+
+function confirmationKey(id: number) {
+  return JSON.stringify([...rechargeScope(id), 'confirmed'])
+}
+
+function readConfirmation(id: number): RechargeConfirmation | null {
+  const raw = localStorage.getItem(confirmationKey(id))
+  if (!raw) return null
+  try {
+    const receipt = JSON.parse(raw)
+    return typeof receipt?.operationID === 'string' && /^[a-f0-9]{32}$/i.test(receipt.operationID) &&
+      Number.isFinite(receipt.balance) ? receipt : null
+  } catch {
+    return null
+  }
+}
+
+export function lastConfirmedRecharge(id: number): string | null {
+  return readConfirmation(id)?.operationID ?? null
+}
+
+function confirmRecharge(id: number, storageKey: string, operationID: string, balance: number) {
+  if (localStorage.getItem(storageKey) !== operationID) return
+  // 先发布服务端回执，再删除待确认单，防止其他页签在两步之间提交旧表单。
+  localStorage.setItem(confirmationKey(id), JSON.stringify({ operationID, balance }))
+  localStorage.removeItem(storageKey)
+}
+
+export function watchPendingRecharges(
+  id: number,
+  onChange: (items: PendingRecharge[]) => void,
+  onConfirmed?: (operationID: string) => void,
+  observed = lastConfirmedRecharge(id),
+) {
   const prefix = JSON.stringify(rechargeScope(id)).slice(0, -1) + ','
-  const sync = (event: StorageEvent) => {
+  const key = confirmationKey(id)
+  const sync = () => {
+    const receipt = readConfirmation(id)
+    if (receipt && receipt.operationID !== observed) {
+      observed = receipt.operationID
+      useUsersStore.setState((state) => ({
+        users: state.users.map((user) => user.id === id ? { ...user, balance: receipt.balance } : user),
+      }))
+      onConfirmed?.(observed)
+    }
+    onChange(pendingRecharges(id))
+  }
+  const handleStorage = (event: StorageEvent) => {
     if (event.storageArea === localStorage && (event.key === null || event.key.startsWith(prefix))) {
-      onChange(pendingRecharges(id))
+      if (event.key === key || event.key === null) sync()
+      else onChange(pendingRecharges(id))
     }
   }
-  window.addEventListener('storage', sync)
-  onChange(pendingRecharges(id))
-  return () => window.removeEventListener('storage', sync)
+  window.addEventListener('storage', handleStorage)
+  sync()
+  return () => window.removeEventListener('storage', handleStorage)
 }
 
 interface RechargeOptions {
   retryOperationID?: string
   acknowledgedPending?: readonly string[]
+  lastConfirmed?: string | null
 }
 
 // 同源标签页对同一对象仓库的读写事务互斥。已有待确认单仍保存在 localStorage。
@@ -109,10 +160,11 @@ async function withRechargeTransaction<T>(scope: string, create: () => T): Promi
   }
 }
 
-async function createPendingRecharge(id: number, amount: number, acknowledged: readonly string[]) {
+async function createPendingRecharge(id: number, amount: number, acknowledged: readonly string[], lastConfirmed: string | null) {
   const create = () => {
+    if (lastConfirmedRecharge(id) !== lastConfirmed) return '其他页签已确认充值，请核对余额并重新输入金额'
     if (pendingRecharges(id).some((item) => !acknowledged.includes(item.operationID))) {
-      return null
+      return '发现新的待确认充值，请先查询原单，或选择发起另一笔充值'
     }
     const bytes = crypto.getRandomValues(new Uint8Array(16))
     const operationID = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -129,7 +181,7 @@ async function createPendingRecharge(id: number, amount: number, acknowledged: r
   } catch (cause) {
     throw new Error('当前浏览器无法安全创建充值单，请启用网站存储或通过 HTTPS 打开后重试', { cause })
   }
-  if (!pending) throw new Error('发现新的待确认充值，请先查询原单，或选择发起另一笔充值')
+  if (typeof pending === 'string') throw new Error(pending)
   return pending
 }
 
@@ -180,7 +232,7 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
       if (status.amount !== Number(rechargePrecision.format(pending.amount))) {
         throw new Error('该单号的实际入账金额与待确认金额不同，请核对充值记录')
       }
-      localStorage.removeItem(pending.storageKey)
+      confirmRecharge(id, pending.storageKey, operationID, status.balance)
     }
     set((state) => ({
       users: state.users.map((user) => user.id === id ? { ...user, balance: status.balance } : user),
@@ -188,7 +240,7 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
     return status.posted
   },
 
-  recharge: async (id, amount, { retryOperationID, acknowledgedPending = [] } = {}) => {
+  recharge: async (id, amount, { retryOperationID, acknowledgedPending = [], lastConfirmed = lastConfirmedRecharge(id) } = {}) => {
     let operationID: string
     let storageKey: string
     if (retryOperationID !== undefined) {
@@ -197,7 +249,7 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
       operationID = pending.operationID
       storageKey = pending.storageKey
     } else {
-      const created = await createPendingRecharge(id, amount, acknowledgedPending)
+      const created = await createPendingRecharge(id, amount, acknowledgedPending, lastConfirmed)
       operationID = created.operationID
       storageKey = created.storageKey
     }
@@ -214,7 +266,7 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
       }
       throw error
     }
-    localStorage.removeItem(storageKey)
+    confirmRecharge(id, storageKey, operationID, updated.balance)
     set((state) => ({ users: state.users.map((user) => (user.id === id ? updated : user)) }))
   },
 }))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -73,6 +74,22 @@ func OpenExistingPostgres() (*gorm.DB, error) {
 	return gorm.Open(postgres.Open(buildDSN()), &gorm.Config{
 		Logger:         newLogger,
 		TranslateError: true,
+	})
+}
+
+//go:embed price_binding_guard.sql
+var priceBindingGuardSQL string
+
+func migratePriceBindingGuard(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext('fk_live_model_price'))").Error; err != nil {
+			return err
+		}
+		var installed bool
+		if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'model_price_bindings'::regclass AND conname = 'fk_live_model_price')").Scan(&installed).Error; err != nil || installed {
+			return err
+		}
+		return tx.Exec(priceBindingGuardSQL).Error
 	})
 }
 
@@ -154,6 +171,9 @@ func NewPostgres(usdCNYRate float64, adminInitPassword string) *gorm.DB {
 		&model.ExchangeRate{},
 	); err != nil {
 		panic(fmt.Sprintf("数据库自动迁移失败: %v", err))
+	}
+	if err := migratePriceBindingGuard(db); err != nil {
+		panic(fmt.Sprintf("安装价格绑定约束失败: %v", err))
 	}
 	log.Println("[DB] AutoMigrate 完成")
 

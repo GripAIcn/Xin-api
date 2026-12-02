@@ -420,15 +420,16 @@ func (h *ChannelHandler) UpdateChannelModel(c *gin.Context) {
 		m.Status = req.Status
 	}
 
-	// 倍率：显式提交则覆盖；选择了计价表但未提交时默认 1；否则保持原值
-	switch {
-	case req.Ratio != nil:
-		m.Ratio = roundRatio(*req.Ratio)
-	case req.ModelPriceID != nil && *req.ModelPriceID > 0:
-		m.Ratio = defaultModelRatio
+	ratio := req.Ratio
+	if ratio != nil {
+		rounded := roundRatio(*ratio)
+		ratio = &rounded
 	}
-
-	if err := h.channelRepo.UpdateModelWithBinding(ctx, m, req.ModelPriceID); err != nil {
+	if err := h.channelRepo.EditModel(ctx, m, req.ModelPriceID, ratio, req.ExpectedPricing); err != nil {
+		if errors.Is(err, postgresql.ErrPriceChanged) {
+			response.AdminFailMsg(c, response.Conflict, "请刷新模型定价后重新编辑，改价需提供当前方案和倍率作为基准")
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.AdminFail(c, response.NotFound)
 			return

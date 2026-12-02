@@ -473,6 +473,21 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		}
 	}
 
+	if len(channels) > 1 {
+		routableIDs, err := h.channelRepo.ListRoutableChannelIDs(ctx, modelName)
+		if err != nil {
+			h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
+				model.LogTypeError, model.ErrorStageLocal, "route_unavailable", err.Error(), nil, nil, nil, rawBody)
+			h.abortLocalError(c, codec, response.ServiceUnavailable)
+			return
+		}
+		routable := make(map[int64]bool, len(routableIDs))
+		for _, id := range routableIDs {
+			routable[id] = true
+		}
+		channels = slices.DeleteFunc(slices.Clone(channels), func(ch model.Channel) bool { return !routable[ch.ID] })
+	}
+
 	// 4. 选路（priority 优先，同级加权轮询）+ 跨渠道重试
 	// 客户端协议级请求头（如 anthropic-beta）：仅在原样透传入站请求体时带给上游
 	clientHeaders := collectClientProtocolHeaders(c.Request.Header)

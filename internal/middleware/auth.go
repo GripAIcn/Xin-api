@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"Xin-api/internal/store/postgresql"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"Xin-api/internal/inbound"
 	"Xin-api/internal/model"
 	"Xin-api/internal/requestctx"
+	"Xin-api/internal/store/postgresql"
 	"Xin-api/pkg/response"
 )
 
@@ -194,8 +195,9 @@ func dataPlaneAuthError(c *gin.Context) {
 // ApiKeyAuth 数据面 API Key 认证中间件
 // 支持 Authorization: Bearer / x-api-key / x-goog-api-key / ?key= 四种取值方式，校验其有效性。
 // 鉴权失败会写应用日志并落一条 error 请求日志，避免 401 请求在管理后台完全不可见。
-func ApiKeyAuth(apiKeyRepo postgresql.ApiKeyRepo, logRepo postgresql.LogRepo) gin.HandlerFunc {
+func ApiKeyAuth(apiKeyRepo postgresql.ApiKeyRepo, logRepo postgresql.LogRepo, ledgerID string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		c.Request = c.Request.WithContext(postgresql.WithRequestLedger(c.Request.Context(), ledgerID))
 		key := extractDataPlaneKey(c)
 		if key == "" {
 			recordAuthFailure(c, logRepo, nil, "", "auth_missing_key", "请求未携带 API Key")
@@ -206,6 +208,13 @@ func ApiKeyAuth(apiKeyRepo postgresql.ApiKeyRepo, logRepo postgresql.LogRepo) gi
 		// 落库只存哈希：对来访明文 Key 求摘要后比对
 		keyHash := model.HashApiKey(key)
 		apiKey, err := apiKeyRepo.GetByKeyHash(c.Request.Context(), keyHash)
+		if errors.Is(err, postgresql.ErrLedgerChanged) {
+			codec := inbound.NewRegistry().New(dataPlaneProtocol(c.Request.URL.Path))
+			status, body := codec.LocalError(response.ServiceUnavailable)
+			c.Data(status, "application/json", body)
+			c.Abort()
+			return
+		}
 		if err != nil {
 			recordAuthFailure(c, logRepo, nil, keyHash, "auth_lookup_error", "API Key 校验失败，请稍后重试")
 			dataPlaneAuthError(c)

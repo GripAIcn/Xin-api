@@ -51,6 +51,32 @@ func TestModelChannelRowsExposeRoutableSeparatelyFromModelSwitch(t *testing.T) {
 			t.Fatalf("admin model list contains %d rows: %v", len(rows), err)
 		}
 		for _, row := range rows {
+			if row.Name == "shared" {
+				source := "inherited"
+				if row.ModelPriceID != nil {
+					source = "direct"
+				}
+				if row.PriceSource != source || row.EffectivePriceID == nil || *row.EffectivePriceID != p.ID ||
+					row.EffectivePriceName == nil || *row.EffectivePriceName != p.Name {
+					t.Fatalf("wrong effective pricing: %+v", row)
+				}
+				channelRows, err := repo.ListModelsByChannelAll(t.Context(), row.ChannelID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, chRow := range channelRows {
+					if chRow.ID == row.ModelID {
+						found = chRow.PriceSource == source && chRow.EffectivePriceID != nil && *chRow.EffectivePriceID == p.ID
+					}
+				}
+				if !found {
+					t.Fatalf("channel pricing disagrees: %+v", channelRows)
+				}
+			} else if row.PriceSource != "unbound" || row.EffectivePriceID != nil {
+				t.Fatalf("unexpected pricing: %+v", row)
+			}
+
 			want := row.Name == "free" || (priceEnabled && row.Name == "shared" && row.ChannelStatus == model.ChannelStatusActive)
 			if row.Routable != want || (row.Status == model.ModelStatusActive) != (row.Name != "off") {
 				t.Fatalf("price enabled=%t: route %+v, want routable=%t", priceEnabled, row, want)

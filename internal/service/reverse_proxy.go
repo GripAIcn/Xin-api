@@ -36,6 +36,19 @@ type ResponseEncoder interface {
 	KeepaliveEvent() []byte
 }
 
+// 同协议响应可直接编码原文，保留供应商特有的分段和签名。计量始终使用规范响应。
+type nativeResponseEncoder interface {
+	Name() string
+	EncodeNativeResponse(body []byte, externalModel string, stream bool) ([]byte, error)
+}
+
+func matchingNativeEncoder(encoder ResponseEncoder, provider string) nativeResponseEncoder {
+	if native, ok := encoder.(nativeResponseEncoder); ok && native.Name() == provider {
+		return native
+	}
+	return nil
+}
+
 // ForwardResult 单次转发的上游信息快照
 type ForwardResult struct {
 	StatusCode          int    // 上游/本地 HTTP 状态码
@@ -123,10 +136,21 @@ func (p *StreamProxy) Forward(
 		}
 		return &ForwardResult{StatusCode: http.StatusBadGateway, LatencyMs: latency}, err
 	}
-	// 非 200 状态码视为上游错误；不在此处写出响应，交由调用方决定是否重试/透传
+	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return p.forwardStream(c, resp, adpt, externalModel, encoder, captureResponseBody)
+	}
+
+	// 正常和错误响应都受独立的读取期限保护，已知错误状态仍可用于跨渠道重试。
+	defer resp.Body.Close()
+	readCtx, cancelRead := context.WithTimeout(c.Request.Context(), p.requestTimeout)
+	defer cancelRead()
+	stopTimeout := context.AfterFunc(readCtx, func() { _ = resp.Body.Close() })
+	defer stopTimeout()
 	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCapturedResponseBytes+1))
+		if readErr != nil || len(respBody) > maxCapturedResponseBytes {
+			respBody = []byte(`{"error":{"type":"upstream_error","message":"Upstream error body was incomplete or too large"}}`)
+		}
 		result := &ForwardResult{
 			StatusCode:    resp.StatusCode,
 			UpstreamReqID: extractUpstreamReqID(resp),
@@ -137,19 +161,6 @@ func (p *StreamProxy) Forward(
 		}
 		return result, &UpstreamError{StatusCode: resp.StatusCode, Body: respBody}
 	}
-
-	// 流式：上游返回 SSE 时逐事件转换下发
-	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return p.forwardStream(c, resp, adpt, externalModel, encoder, captureResponseBody)
-	}
-
-	// 非流式：读取完整响应并转换
-	defer resp.Body.Close()
-	// Client 已关闭整段超时，此处按 requestTimeout 给响应体读取单独兜底，避免上游只回 header 时挂死
-	readCtx, cancelRead := context.WithTimeout(c.Request.Context(), p.requestTimeout)
-	defer cancelRead()
-	stopTimeout := context.AfterFunc(readCtx, func() { _ = resp.Body.Close() })
-	defer stopTimeout()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -175,7 +186,12 @@ func (p *StreamProxy) Forward(
 
 	// 写回客户端前按入站协议再编码（计费元信息仍从 OpenAI 格式字节解析）
 	mout := converted
-	if encoder != nil {
+	if native := matchingNativeEncoder(encoder, adpt.Name()); native != nil {
+		mout, err = native.EncodeNativeResponse(respBody, externalModel, false)
+		if err != nil {
+			return &ForwardResult{StatusCode: http.StatusBadGateway}, err
+		}
+	} else if encoder != nil {
 		if encoded, encErr := encoder.EncodeResponse(converted); encErr == nil {
 			mout = encoded
 		}
@@ -252,6 +268,11 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 
 	// Gemini 的候选结束后可另发用量；尾部等待使用绝对期限，保活事件不会延长它。
 	trailer, _ := adpt.(adapter.StreamUsageTrailer)
+	native := matchingNativeEncoder(encoder, adpt.Name())
+	eventEncoder := encoder
+	if native != nil {
+		eventEncoder = nil
+	}
 	var trailerDeadline <-chan time.Time
 	var trailerExpired bool
 	var firstChunkWritten bool
@@ -340,7 +361,10 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 				idleCh = nil
 			}
 		}
-		encoded, err := encodeStreamEvents(converted, encoder, result)
+		encoded, err := encodeStreamEvents(converted, eventEncoder, result)
+		if err == nil && native != nil && len(converted) > 0 {
+			encoded, err = native.EncodeNativeResponse(ev.event, externalModel, true)
+		}
 		if err != nil {
 			streamErr = err
 			return false

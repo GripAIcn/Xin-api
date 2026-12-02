@@ -41,6 +41,14 @@ func (r priceTestChannels) ListActiveByModel(context.Context, string) ([]model.C
 	return r.channels, nil
 }
 
+func (r *priceTestChannels) ListRoutableChannelIDs(_ context.Context, _ string) ([]int64, error) {
+	ids := make([]int64, 0, len(r.channels))
+	for _, channel := range r.channels {
+		ids = append(ids, channel.ID)
+	}
+	return ids, nil
+}
+
 func (r *priceTestChannels) ResolveModelRoute(_ context.Context, channelID int64, _ string) (*model.ModelRoute, error) {
 	r.lookups = append(r.lookups, channelID)
 	if r.err != nil {
@@ -108,6 +116,7 @@ func TestChatPricingBeforeForward(t *testing.T) {
 		freeUSD        bool
 		retry          bool
 		preflightRetry bool
+		stalledError   bool
 		wantStatus     int
 		wantCalls      int32
 		wantChannels   []int64
@@ -121,13 +130,18 @@ func TestChatPricingBeforeForward(t *testing.T) {
 		{name: "unbound model retains zero price", wantStatus: 200, wantCalls: 1, wantChannels: []int64{1}, wantCost: "0"},
 		{name: "explicit zero USD price needs no exchange rate", freeUSD: true, wantStatus: 200, wantCalls: 1, wantChannels: []int64{1}, wantCost: "0"},
 		{name: "retry from USD to CNY takes successful channel price", retry: true, rates: &priceTestRates{rate: &model.ExchangeRate{Rate: model.MoneyFromFloat(7.25)}}, wantStatus: 200, wantCalls: 2, wantChannels: []int64{1, 2}, wantCost: "4"},
+		{name: "stalled 503 body still retries and charges the successful channel", retry: true, stalledError: true, rates: &priceTestRates{rate: &model.ExchangeRate{Rate: model.MoneyFromFloat(7)}}, wantStatus: 200, wantCalls: 2, wantChannels: []int64{1, 2}, wantCost: "4"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 && tc.retry && !tc.preflightRetry {
 					w.WriteHeader(http.StatusServiceUnavailable)
+					if tc.stalledError {
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+					}
 					return
 				}
 				_, _ = io.WriteString(w, `{"model":"m","usage":{"completion_tokens":1000000}}`)
@@ -157,11 +171,14 @@ func TestChatPricingBeforeForward(t *testing.T) {
 			adapters := adapter.NewRegistry()
 			adapters.Register(adapter.NewOpenAIAdapter)
 			h := NewChatHandler(channels, cache, "test-ledger", time.Minute,
-				routing.NewWeightedRouter(nil, nil), priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, 0),
+				routing.NewWeightedRouter(nil), priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, 0),
 				adapters, inbound.NewRegistry(), logs, priceTestUser{}, tc.rates, "", false, false)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
 			c.Set(middleware.CtxUserIDKey, int64(10))
 			c.Set(middleware.CtxAPIKeyIDKey, int64(20))
 			h.HandleDataPlane(c)
@@ -202,6 +219,22 @@ func (a *pausedPriceAdapter) BuildUpstreamRequest(body []byte, name, key string)
 	a.entered <- struct{}{}
 	<-a.resume
 	return a.ProviderAdapter.BuildUpstreamRequest(body, name, key)
+}
+
+type countingRouteRepo struct {
+	postgresql.ChannelRepo
+	candidateReads int
+	snapshotReads  int
+}
+
+func (r *countingRouteRepo) ListRoutableChannelIDs(ctx context.Context, name string) ([]int64, error) {
+	r.candidateReads++
+	return r.ChannelRepo.ListRoutableChannelIDs(ctx, name)
+}
+
+func (r *countingRouteRepo) ResolveModelRoute(ctx context.Context, id int64, name string) (*model.ModelRoute, error) {
+	r.snapshotReads++
+	return r.ChannelRepo.ResolveModelRoute(ctx, id, name)
 }
 
 func TestPostgresChatChargesRoutedModel(t *testing.T) {
@@ -260,7 +293,7 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 	makeHandler := func(factory adapter.AdapterFactory) *ChatHandler {
 		adapters := adapter.NewRegistry()
 		adapters.Register(factory)
-		return NewChatHandler(channelRepo, offlinePriceTestCache(t), "test-ledger", time.Minute, routing.NewWeightedRouter(nil, nil),
+		return NewChatHandler(channelRepo, offlinePriceTestCache(t), "test-ledger", time.Minute, routing.NewWeightedRouter(nil),
 			priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, 0), adapters, inbound.NewRegistry(), postgresql.NewLogRepo(db, nil), postgresql.NewUserRepo(db), nil, "", false, false)
 	}
 	call := func(h *ChatHandler, name string) *httptest.ResponseRecorder {
@@ -384,6 +417,31 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 		if bill.ChannelID == nil || *bill.ChannelID != backup.ID || bill.SettleCost.String() != "1" {
 			t.Fatalf("wrong backup channel charge: %+v", bill)
 		}
+	})
+
+	t.Run("disabled prices are filtered together before routing", func(t *testing.T) {
+		plan := model.ModelPrice{Name: "batch", Currency: model.CurrencyCNY, OutputPrice: model.MoneyFromFloat(1)}
+		create(&plan)
+		const name = "batch-routes"
+		for i := 0; i < 4; i++ {
+			channel := model.Channel{Name: fmt.Sprintf("batch-%d", i), Provider: "openai", BaseURL: upstream.URL, Protocol: model.StringArray{"chat"}}
+			create(&channel)
+			register(channel.ID, name, name, 1, &plan.ID)
+		}
+		if err := postgresql.NewModelPriceRepo(db).UpdateStatus(context.Background(), plan.ID, model.ModelPriceStatusDisabled); err != nil {
+			t.Fatal(err)
+		}
+		handler := makeHandler(adapter.NewOpenAIAdapter)
+		repo := &countingRouteRepo{ChannelRepo: channelRepo}
+		handler.channelRepo = repo
+		if w := call(handler, name); w.Code != http.StatusServiceUnavailable || repo.candidateReads != 1 || repo.snapshotReads != 0 || len(forwarded) != 0 {
+			t.Fatalf("status=%d candidate reads=%d snapshot reads=%d calls=%d", w.Code, repo.candidateReads, repo.snapshotReads, len(forwarded))
+		}
+		register(backup.ID, name, "backup-batch", 1, &standard.ID)
+		if w := call(handler, name); w.Code != http.StatusOK || repo.candidateReads != 2 || repo.snapshotReads != 1 {
+			t.Fatalf("status=%d candidate reads=%d snapshot reads=%d", w.Code, repo.candidateReads, repo.snapshotReads)
+		}
+		assertForwarded(t, "backup-batch")
 	})
 
 	t.Run("stale Redis mapping and channel data cannot override the route snapshot", func(t *testing.T) {

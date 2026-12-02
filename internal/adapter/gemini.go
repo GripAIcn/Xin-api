@@ -22,6 +22,7 @@ type geminiAdapter struct {
 	toolCount   int            // 已下发的 tool_calls 数量
 	hasToolCall bool           // 本流是否出现过函数调用（决定 finish_reason）
 	finished    bool           // 已收到候选的 finishReason，等待用量尾块或 EOF
+	usage       geminiUsageMetadata
 }
 
 // NewGeminiAdapter 创建 Google Gemini 协议适配器
@@ -180,7 +181,10 @@ func (a *geminiAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiKey 
 
 // ConvertResponse 将 Gemini 非流式响应转换为 OpenAI Chat Completion
 func (a *geminiAdapter) ConvertResponse(body []byte, externalModel string) ([]byte, error) {
-	var resp geminiResponse
+	var resp struct {
+		geminiResponse
+		UsageMetadata geminiUsageMetadata `json:"usageMetadata"`
+	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return body, nil
 	}
@@ -217,7 +221,7 @@ func (a *geminiAdapter) ConvertResponse(body []byte, externalModel string) ([]by
 				"finish_reason": finishReason,
 			},
 		},
-		"usage": geminiUsage(resp.UsageMetadata),
+		"usage": geminiUsage(resp.UsageMetadata, false),
 	}
 
 	return jsonx.Marshal(out)
@@ -231,15 +235,30 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 	if len(payload) == 0 {
 		return nil, nil
 	}
+	if a.finished && bytes.Equal(payload, []byte("[DONE]")) {
+		a.finished = false
+		return openaiSSE(payload), nil
+	}
 
-	var resp geminiResponse
+	var resp struct {
+		geminiResponse
+		UsageMetadata json.RawMessage `json:"usageMetadata"`
+	}
 	if err := json.Unmarshal(payload, &resp); err != nil {
 		return nil, nil
 	}
 	if e := resp.Error; e != nil {
 		return nil, newStreamError(e.Code, e.Status, e.Message)
 	}
-	hasUsage := resp.UsageMetadata != (geminiUsageMetadata{})
+	hasUsage := len(resp.UsageMetadata) > 0 && !bytes.Equal(resp.UsageMetadata, []byte("null"))
+	if hasUsage {
+		// Gemini 上报累计计数。兼容尾块只更新部分字段，重复上报不会累加。
+		usage := a.usage
+		if err := json.Unmarshal(resp.UsageMetadata, &usage); err != nil {
+			return nil, nil
+		}
+		a.usage = usage
+	}
 	if len(resp.Candidates) == 0 && !hasUsage {
 		return nil, nil
 	}
@@ -269,20 +288,15 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 		out["choices"] = []map[string]any{{"index": 0, "delta": delta, "finish_reason": finishReason}}
 	}
 	if hasUsage {
-		out["usage"] = geminiUsage(resp.UsageMetadata)
+		out["usage"] = geminiUsage(a.usage, true)
 	}
 
 	data, err := jsonx.Marshal(out)
 	if err != nil {
 		return nil, nil
 	}
-	result := openaiSSE(data)
-	// 用量有时在候选之后单独发送。等它到达，或由代理在 EOF 时结束。
-	if a.finished && hasUsage {
-		a.finished = false
-		result = append(result, "data: [DONE]\n\n"...)
-	}
-	return result, nil
+	// STOP 可以携带阶段用量。代理在 EOF 或尾部期限届满时统一发送结束事件。
+	return openaiSSE(data), nil
 }
 
 // UpstreamModelsRequest 构造 GET {base}/v1beta/models 请求
@@ -351,16 +365,17 @@ type geminiUsageMetadata struct {
 
 // geminiUsage Gemini usageMetadata → OpenAI usage：
 // promptTokenCount 已含缓存命中，cachedContentTokenCount 作为 cached_tokens 明细
-func geminiUsage(m geminiUsageMetadata) map[string]any {
+func geminiUsage(m geminiUsageMetadata, stream bool) map[string]any {
 	usage := map[string]any{
 		"prompt_tokens":     m.PromptTokenCount,
 		"completion_tokens": m.CandidatesTokenCount + m.ThoughtsTokenCount,
 		"total_tokens":      m.TotalTokenCount,
 	}
-	if m.CachedContentTokenCount > 0 {
+	// 流式快照需要显式写出零值，才能覆盖前一块的缓存和推理计数。
+	if stream || m.CachedContentTokenCount > 0 {
 		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": m.CachedContentTokenCount}
 	}
-	if m.ThoughtsTokenCount > 0 {
+	if stream || m.ThoughtsTokenCount > 0 {
 		usage["completion_tokens_details"] = map[string]int{"reasoning_tokens": m.ThoughtsTokenCount}
 	}
 	return usage
@@ -373,9 +388,8 @@ type geminiResponse struct {
 		Status  string `json:"status"`
 		Message string `json:"message"`
 	} `json:"error"`
-	Candidates    []geminiCandidate   `json:"candidates"`
-	UsageMetadata geminiUsageMetadata `json:"usageMetadata"`
-	ModelVersion  string              `json:"modelVersion"`
+	Candidates   []geminiCandidate `json:"candidates"`
+	ModelVersion string            `json:"modelVersion"`
 }
 
 // geminiParts 将 OpenAI message.content 转为 Gemini parts：

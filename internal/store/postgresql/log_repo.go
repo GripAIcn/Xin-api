@@ -42,14 +42,16 @@ func NewLogRepo(db *gorm.DB, backup *SettlementBackup) LogRepo {
 }
 
 func (r *logRepo) Create(ctx context.Context, log *model.RequestLog) error {
-	return r.db.WithContext(ctx).Create(log).Error
+	return onRequestLedger(ctx, r.db, func(tx *gorm.DB) error { return tx.Create(log).Error })
 }
 
 func (r *logRepo) CreatePayload(ctx context.Context, payload *model.RequestPayload) error {
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "request_id"}, {Name: "created_at"}},
-		DoNothing: true,
-	}).Create(payload).Error
+	return onRequestLedger(ctx, r.db, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "request_id"}, {Name: "created_at"}},
+			DoNothing: true,
+		}).Create(payload).Error
+	})
 }
 
 func (r *logRepo) CreateAudit(ctx context.Context, audit *model.AuditLog) error {

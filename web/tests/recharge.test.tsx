@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { beforeEach, test, type TestContext } from 'node:test'
 import apiClient from '../src/lib/api-client'
 import { useAuthStore } from '../src/stores/auth'
-import { pendingRecharges, watchPendingRecharges, useUsersStore } from '../src/stores/users'
+import { lastConfirmedRecharge, pendingRecharges, watchPendingRecharges, useUsersStore } from '../src/stores/users'
 
 const storage = new Map<string, string>()
 const tabStorage = new Map<string, string>()
@@ -76,7 +76,7 @@ test('同额新充值独立入账，重开后显式重试原单只确认一次',
   await recharge(1, 100, { retryOperationID: sent[0] })
   assert.equal(sent[3], sent[0])
   assert.equal(balance, 200)
-  assert.equal(storage.size, 0)
+  assert.equal(lastConfirmedRecharge(1), sent[0])
   await recharge(1, 100)
   assert.equal(balance, 300)
 })
@@ -89,7 +89,7 @@ test('升级后可重试旧充值，其他管理员、用户和金额不能复�
   apiClient.defaults.adapter = async (config) => {
     requests++
     assert.deepEqual(JSON.parse(config.data), { amount: 50, operation_id: oldID })
-    return { config, status: 200, statusText: 'OK', headers: {}, data: { code: 20000, data: { id: 1 } } }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { code: 20000, data: { id: 1, balance: 50 } } }
   }
   assert.deepEqual(pendingRecharges(2), [])
   await assert.rejects(recharge(2, 50, { retryOperationID: oldID }))
@@ -102,7 +102,7 @@ test('升级后可重试旧充值，其他管理员、用户和金额不能复�
   await recharge(1, 50, { retryOperationID: pendingRecharges(1)[0].operationID })
   assert.equal(requests, 1)
   assert.equal(tabStorage.size, 0)
-  assert.equal(storage.size, 0)
+  assert.equal(lastConfirmedRecharge(1), oldID)
 })
 
 test('忽略损坏的充值键和单号，时间损坏的可识别订单仍可恢复', () => {
@@ -216,6 +216,40 @@ test('预先打开的充值弹窗接收跨页登记，事件送达前提交也�
   notify()
   assert.deepEqual(changes.at(-1), [])
   assert.equal(posts, 1)
+})
+
+test('另一页签确认后刷新余额并通知清空旧草稿，延迟收到事件也不能按原金额再发新单', async (t) => {
+  const events = new EventTarget()
+  replaceGlobal(t, 'window', events)
+  const seen: string[] = []
+  useUsersStore.setState({ users: [{ id: 1, balance: 10 } as import('../src/types/api').User] })
+  const startingReceipt = lastConfirmedRecharge(1)
+  const stop = watchPendingRecharges(1, () => {}, (op) => seen.push(op), startingReceipt)
+  let posts = 0
+  apiClient.defaults.adapter = async (config) => {
+    assert.equal(config.method, 'post')
+    posts++
+    return { config, status: 200, statusText: 'OK', headers: {},
+      data: { code: 20000, data: { id: 1, balance: 11.25 } } }
+  }
+  const { recharge } = useUsersStore.getState()
+  await recharge(1, 1.25)
+  const op = lastConfirmedRecharge(1)
+  assert.ok(op)
+  assert.equal(pendingRecharges(1).length, 0)
+  // 使用与确认页签不同的、仍展示旧余额的视图。
+  useUsersStore.setState({ users: [{ id: 1, balance: 10 } as import('../src/types/api').User] })
+  await assert.rejects(recharge(1, 1.25, { lastConfirmed: startingReceipt }), /重新输入金额/)
+  const [key] = storage.keys()
+  for (let i = 0; i < 2; i++) {
+    events.dispatchEvent(Object.assign(new Event('storage'), { storageArea: localStorage, key }))
+  }
+  assert.deepEqual(seen, [op])
+  assert.equal(useUsersStore.getState().users[0]?.balance, 11.25)
+  assert.equal(posts, 1)
+  await recharge(1, 2, { lastConfirmed: op })
+  assert.equal(posts, 2)
+  stop()
 })
 
 test('没有 Web Locks 时两个新充值必须依次取得同一 IndexedDB 写事务，只有第一笔会提交', async (t) => {

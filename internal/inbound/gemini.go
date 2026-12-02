@@ -15,6 +15,49 @@ type geminiCodec struct{}
 
 func (c *geminiCodec) Name() string { return ProtocolGemini }
 
+// Gemini 同协议响应保留原始 parts（含 thought、thoughtSignature 和排列顺序）。
+func (c *geminiCodec) EncodeNativeResponse(body []byte, externalModel string, stream bool) ([]byte, error) {
+	if stream {
+		body = extractSSEPayload(body)
+		if len(body) == 0 || string(body) == "[DONE]" {
+			return nil, nil
+		}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return nil, fmt.Errorf("gemini: expected an upstream response object")
+	}
+	if _, present := fields["modelVersion"]; present || !stream {
+		fields["modelVersion"], _ = json.Marshal(externalModel)
+	}
+	data, err := json.Marshal(fields)
+	if err != nil || !stream {
+		return data, err
+	}
+	return sseEvent("", data), nil
+}
+
+type geminiGenerationConfig struct {
+	MaxOutputTokens *int                       `json:"maxOutputTokens"`
+	Temperature     *float64                   `json:"temperature"`
+	TopP            *float64                   `json:"topP"`
+	ThinkingConfig  map[string]json.RawMessage `json:"thinkingConfig"`
+}
+
+// ProtoJSON 也允许 proto 中的原始字段名；同一字段出现两种拼法时拒绝歧义。
+func normalizeGeminiKeys(fields map[string]json.RawMessage, aliases map[string]string) error {
+	for alias, canonical := range aliases {
+		if value, found := fields[alias]; found {
+			if _, duplicate := fields[canonical]; duplicate {
+				return fmt.Errorf("gemini: both %s and %s were supplied", canonical, alias)
+			}
+			fields[canonical] = value
+			delete(fields, alias)
+		}
+	}
+	return nil
+}
+
 // NormalizeRequest Gemini generateContent 请求 → 规范 OpenAI Chat 请求
 // 模型名来自 URL 路径；contents/systemInstruction → messages；generationConfig → 采样参数
 func (c *geminiCodec) NormalizeRequest(body []byte, opts NormalizeOptions) ([]byte, error) {
@@ -22,18 +65,40 @@ func (c *geminiCodec) NormalizeRequest(body []byte, opts NormalizeOptions) ([]by
 		return nil, fmt.Errorf("gemini: model field is required in path")
 	}
 	var req struct {
-		Contents          []geminiContent `json:"contents"`
-		SystemInstruction *geminiContent  `json:"systemInstruction"`
-		GenerationConfig  struct {
-			MaxOutputTokens *int                       `json:"maxOutputTokens"`
-			Temperature     *float64                   `json:"temperature"`
-			TopP            *float64                   `json:"topP"`
-			ThinkingConfig  map[string]json.RawMessage `json:"thinkingConfig"`
-		} `json:"generationConfig"`
+		Contents          []geminiContent            `json:"contents"`
+		SystemInstruction *geminiContent             `json:"systemInstruction"`
+		GenerationConfig  map[string]json.RawMessage `json:"generationConfig"`
+		ProtoConfig       map[string]json.RawMessage `json:"generation_config"`
 	}
 	if len(body) > 0 {
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, fmt.Errorf("gemini: parse request body failed: %w", err)
+		}
+	}
+	var cfg geminiGenerationConfig
+	if req.ProtoConfig != nil {
+		if req.GenerationConfig != nil {
+			return nil, fmt.Errorf("gemini: both generationConfig and generation_config were supplied")
+		}
+		req.GenerationConfig = req.ProtoConfig
+	}
+	if req.GenerationConfig != nil {
+		if err := normalizeGeminiKeys(req.GenerationConfig, map[string]string{
+			"max_output_tokens": "maxOutputTokens", "top_p": "topP", "thinking_config": "thinkingConfig",
+		}); err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(req.GenerationConfig)
+		if err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(raw, &cfg); err != nil {
+			return nil, err
+		}
+		if err = normalizeGeminiKeys(cfg.ThinkingConfig, map[string]string{
+			"thinking_budget": "thinkingBudget", "include_thoughts": "includeThoughts", "thinking_level": "thinkingLevel",
+		}); err != nil {
+			return nil, err
 		}
 	}
 
@@ -56,18 +121,18 @@ func (c *geminiCodec) NormalizeRequest(body []byte, opts NormalizeOptions) ([]by
 		"messages": messages,
 		"stream":   opts.Stream,
 	}
-	if req.GenerationConfig.MaxOutputTokens != nil {
-		out["max_tokens"] = *req.GenerationConfig.MaxOutputTokens
+	if cfg.MaxOutputTokens != nil {
+		out["max_tokens"] = *cfg.MaxOutputTokens
 	}
-	if req.GenerationConfig.Temperature != nil {
-		out["temperature"] = *req.GenerationConfig.Temperature
+	if cfg.Temperature != nil {
+		out["temperature"] = *cfg.Temperature
 	}
-	if req.GenerationConfig.TopP != nil {
-		out["top_p"] = *req.GenerationConfig.TopP
+	if cfg.TopP != nil {
+		out["top_p"] = *cfg.TopP
 	}
 	// Preserve provider-specific limits (including an explicit zero) for Gemini routing.
-	if req.GenerationConfig.ThinkingConfig != nil {
-		out["generationConfig"] = map[string]any{"thinkingConfig": req.GenerationConfig.ThinkingConfig}
+	if cfg.ThinkingConfig != nil {
+		out["generationConfig"] = map[string]any{"thinkingConfig": cfg.ThinkingConfig}
 	}
 	return jsonx.Marshal(out)
 }

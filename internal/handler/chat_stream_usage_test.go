@@ -46,7 +46,7 @@ func runStreamRequest(t *testing.T, protocol, provider, request string, serve ht
 	channel := model.Channel{ID: 1, Provider: provider, BaseURL: upstream.URL, Weight: 1}
 	breaker := &streamTestBreaker{}
 	h := NewChatHandler(&priceTestChannels{channels: []model.Channel{channel}, priceByChannel: map[int64]*model.PriceSnapshot{1: price}}, offlinePriceTestCache(t), "test-ledger", time.Minute,
-		routing.NewWeightedRouter(nil, nil), breaker, service.NewStreamProxy(time.Second, 0, 150*time.Millisecond),
+		routing.NewWeightedRouter(nil), breaker, service.NewStreamProxy(time.Second, 0, 150*time.Millisecond),
 		adapters, inbound.NewRegistry(), logs, priceTestUser{}, nil, "", false, false)
 	w := streamTestWriter{httptest.NewRecorder()}
 	c, _ := gin.CreateTestContext(w)

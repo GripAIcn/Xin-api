@@ -1,3 +1,4 @@
+import { modelPriceLabel } from '@/lib/model-price-options'
 import { useState } from 'react'
 import { Pencil, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -93,12 +94,6 @@ export default function ModelChannelsDialog({
     } finally {
       setDeleteTarget(null)
     }
-  }
-
-  const renderPrice = (entry: ModelChannelEntry) => {
-    if (!entry.price_name)
-      return <span className="text-muted-foreground">-</span>
-    return <span className="text-sm">{entry.price_name}</span>
   }
 
   return (
@@ -204,7 +199,7 @@ export default function ModelChannelsDialog({
                             </div>
                           )}
                         </TableCell>
-                        <TableCell>{renderPrice(entry)}</TableCell>
+                        <TableCell>{modelPriceLabel(entry)}</TableCell>
                         <TableCell>{entry.ratio ?? 1}</TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1">

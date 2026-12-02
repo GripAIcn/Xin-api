@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"Xin-api/internal/model"
 	"Xin-api/internal/store/postgresql"
+	"Xin-api/internal/testutil"
 )
 
 // stubApiKeyRepo 是 postgresql.ApiKeyRepo 的测试替身：
@@ -107,7 +109,7 @@ func TestApiKeyAuthMessagesAnthropicError(t *testing.T) {
 	var gotUserID int64
 
 	router := gin.New()
-	router.Use(ApiKeyAuth(&stubApiKeyRepo{}, nil))
+	router.Use(ApiKeyAuth(&stubApiKeyRepo{}, nil, ""))
 	router.POST("/v1/messages", func(c *gin.Context) {
 		// ApiKeyAuth 注入的是 int64，故直接断言为 int64（c.GetInt 仅识别 int）
 		if v, ok := c.Get(CtxUserIDKey); ok {
@@ -150,7 +152,7 @@ func TestApiKeyAuthChatKeepsOpenAIError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	router := gin.New()
-	router.Use(ApiKeyAuth(&stubApiKeyRepo{}, nil))
+	router.Use(ApiKeyAuth(&stubApiKeyRepo{}, nil, ""))
 	router.POST("/v1/chat/completions", func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
@@ -167,5 +169,41 @@ func TestApiKeyAuthChatKeepsOpenAIError(t *testing.T) {
 	}
 	if !strings.Contains(body, "invalid_api_key") {
 		t.Fatalf("期望 OpenAI 错误结构含 invalid_api_key，实际响应 %s", body)
+	}
+}
+
+// After a live cutover the copied API key can still match, but the stale
+// gateway must reject the request before it calls any forwarding handler.
+func TestApiKeyAuthRejectsChangedLedgerBeforeForward(t *testing.T) {
+	db := testutil.NewIsolatedPostgres(t)
+	if err := db.AutoMigrate(&model.SettlementLedger{}, &model.PendingSettlement{}, &model.ApiKey{}); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := postgresql.OpenSettlementBackup(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.ApiKey{KeyHash: model.HashApiKey("cutover-secret"), UserID: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	engine := gin.New()
+	engine.Use(ApiKeyAuth(postgresql.NewApiKeyRepo(db), nil, backup.LedgerID()))
+	engine.POST("/v1/chat/completions", func(c *gin.Context) { called++; c.Status(http.StatusNoContent) })
+	request := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.Header.Set("Authorization", "Bearer cutover-secret")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w.Code
+	}
+	if got := request(); got != http.StatusNoContent {
+		t.Fatalf("authorized request status %d", got)
+	}
+	if err := db.Model(&model.SettlementLedger{}).Where("slot = 1").Update("ledger_id", uuid.NewString()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := request(); got != http.StatusServiceUnavailable || called != 1 {
+		t.Fatalf("request after cutover: status %d, forwarded %d", got, called)
 	}
 }

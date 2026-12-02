@@ -34,7 +34,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	exchangeRateRepo := postgresql.NewExchangeRateRepo(db)
 	exchangeRateHandler := handler.NewExchangeRateHandler(exchangeRateRepo)
 	channelMetricHandler := handler.NewChannelMetricHandler(postgresql.NewChannelMetricRepo(db), metricAggregator)
-	channelRouter := routing.NewWeightedRouter(service.NewWeightedRRBalancer(), breaker)
+	channelRouter := routing.NewWeightedRouter(service.NewWeightedRRBalancer())
 	streamProxy := service.NewStreamProxy(cfg.Proxy.RequestTimeout, cfg.Proxy.StreamKeepaliveInterval, cfg.Proxy.StreamIdleTimeout)
 
 	// 2. 创建 v1 版本的统一根路由组
@@ -44,7 +44,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 		// 开放路由组 (Public Group)：不需要携带 Token
 		// ==========================================
 		// 登录接口按客户端 IP 限流：桶容量 10，每秒补充 1 个令牌
-		loginLimiter := middleware.NewDistributedLimiter(rdb)
+		loginLimiter := middleware.NewDistributedLimiter(rdb, backup.LedgerID())
 		public := v1.Group("/auth")
 		{
 			public.POST("/login", loginLimiter.LoginRateLimit(10, 1, 1), userHandler.Login) // 用户登录获取 Token（按 IP 限流）
@@ -158,7 +158,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 		)
 		modelHandler := handler.NewModelHandler(channelRepo)
 		dataPlane := v1.Group("")
-		dataPlane.Use(middleware.ApiKeyAuth(apiKeyRepo, logRepo))
+		dataPlane.Use(middleware.ApiKeyAuth(apiKeyRepo, logRepo, backup.LedgerID()))
 		{
 			dataPlane.GET("/models", modelHandler.ListModels)                // OpenAI 模型列表（仅启用模型）
 			dataPlane.POST("/chat/completions", chatHandler.HandleDataPlane) // OpenAI Chat 兼容
@@ -168,7 +168,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 
 		// Gemini 原生路径不在 /v1 前缀下，单独挂载（:model 捕获整段，如 gemini-2.0-flash:generateContent）
 		geminiPlane := r.Group("/v1beta")
-		geminiPlane.Use(middleware.ApiKeyAuth(apiKeyRepo, logRepo))
+		geminiPlane.Use(middleware.ApiKeyAuth(apiKeyRepo, logRepo, backup.LedgerID()))
 		{
 			geminiPlane.POST("/models/:model", chatHandler.HandleGemini)
 		}

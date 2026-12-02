@@ -39,6 +39,7 @@ import {
 } from '@/api/modules/channels'
 import { useChannelStore } from '@/stores/channels'
 import { usePriceStore } from '@/stores/prices'
+import { buildModelPayload } from '@/lib/model-payload'
 import { modelPriceOptions } from '@/lib/model-price-options'
 import type { Channel, ModelChannelEntry } from '@/types/api'
 
@@ -76,55 +77,6 @@ const EMPTY_FORM: ModelFormValues = {
   status: 'active',
   model_price_id: '0',
   ratio: '1',
-}
-
-// 将逗号分隔文本拆成去空数组（用于 capabilities）
-const splitList = (value: string): string[] =>
-  value.split(',').map((s) => s.trim()).filter(Boolean)
-
-// 空串转为 undefined，否则转数字（非法值同样置空）
-const toOptionalNumber = (value: string): number | undefined => {
-  const trimmed = value.trim()
-  if (!trimmed) return undefined
-  const num = Number(trimmed)
-  return Number.isFinite(num) ? num : undefined
-}
-
-// 表单值 → 渠道模型请求体（新增/编辑共用）
-// 价格方案语义：新增态「不绑定」不提交该字段；编辑态始终提交（0=解绑 / >0=绑定）
-const buildPayload = (values: ModelFormValues, isEdit: boolean) => {
-  const priceId = toOptionalNumber(values.model_price_id)
-  const payload: {
-    name: string
-    upstream_model: string
-    context_length?: number
-    max_output_tokens?: number
-    capabilities: string[]
-    status: 'active' | 'disabled'
-    model_price_id?: number
-    ratio?: number
-  } = {
-    name: values.name.trim(),
-    upstream_model: values.upstream_model.trim(),
-    context_length: toOptionalNumber(values.context_length),
-    max_output_tokens: toOptionalNumber(values.max_output_tokens),
-    capabilities: splitList(values.capabilities),
-    status: values.status,
-  }
-  if (isEdit) {
-    payload.model_price_id = priceId ?? 0
-  } else if (priceId != null && priceId > 0) {
-    payload.model_price_id = priceId
-  }
-
-  // 倍率：显式填写则提交；选择计价表但未填时默认为 1
-  const ratio = toOptionalNumber(values.ratio)
-  if (ratio != null) {
-    payload.ratio = ratio
-  } else if (priceId != null && priceId > 0) {
-    payload.ratio = 1
-  }
-  return payload
 }
 
 interface ModelFormSheetProps {
@@ -241,7 +193,7 @@ export default function ModelFormSheet({
       setChannelError('至少选择一个渠道')
       return
     }
-    const payload = buildPayload(values, false)
+    const payload = buildModelPayload(values)
     const nameById = new Map<number, string>(
       channels.map((c) => [c.id, c.name] as const),
     )
@@ -293,7 +245,7 @@ export default function ModelFormSheet({
       await updateChannelModel(
         editing.entry.channel_id,
         editing.entry.model_id,
-        buildPayload(values, true),
+        buildModelPayload(values, editing.entry),
       )
       toast.success('模型更新成功')
       onOpenChange(false)
@@ -529,7 +481,7 @@ export default function ModelFormSheet({
                       </SelectTrigger>
                     </FormControl>
                     <SelectContent>
-                      <SelectItem value="0">不绑定</SelectItem>
+                      <SelectItem value="0">无直接绑定（可继承同名方案）</SelectItem>
                       {modelPriceOptions(prices, field.value).map((option) => (
                         <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
                           {option.label}

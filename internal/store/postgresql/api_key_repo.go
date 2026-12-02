@@ -45,6 +45,26 @@ func (r *apiKeyRepo) DeleteSoftByUser(ctx context.Context, id int64, userID int6
 }
 
 func (r *apiKeyRepo) GetByKeyHash(ctx context.Context, keyHash string) (*model.ApiKey, error) {
+	if owner := requestLedger(ctx); owner != "" {
+		// Keep missing credentials distinct from a backend serving a different ledger.
+		var row struct {
+			model.ApiKey
+			LedgerID string
+		}
+		err := r.db.WithContext(ctx).Raw(`SELECT l.ledger_id, k.* FROM settlement_ledgers l
+            LEFT JOIN api_keys k ON k.key_hash = ? AND k.deleted_at IS NULL AND l.ledger_id = ?
+            WHERE l.slot = 1`, keyHash, owner).Scan(&row).Error
+		if err != nil {
+			return nil, err
+		}
+		if row.LedgerID != owner {
+			return nil, ErrLedgerChanged
+		}
+		if row.ID == 0 {
+			return nil, nil
+		}
+		return &row.ApiKey, nil
+	}
 	apiKey, err := gorm.G[model.ApiKey](r.db).Where("key_hash = ?", keyHash).First(ctx)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

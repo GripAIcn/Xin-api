@@ -204,7 +204,7 @@ func TestPostgresDiagnosticLockCannotRollbackDebit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if err := repo.CreateWithBilling(ctx, &s.Log, &s.Billing, &model.RequestPayload{RequestID: s.Log.RequestID}); err != nil {
+	if err := repo.CreateWithBilling(WithRequestLedger(ctx, repo.backup.LedgerID()), &s.Log, &s.Billing, &model.RequestPayload{RequestID: s.Log.RequestID}); err != nil {
 		t.Fatal(err)
 	}
 	var bill model.BillingRecord
@@ -240,7 +240,7 @@ func TestPostgresLegacySnapshotRepairsLabelsAndHistoricalMetrics(t *testing.T) {
 	// A request already represented in the same historical bucket must survive the incremental reaggregation.
 	peer := s
 	peer.Log.RequestID, peer.Billing.RequestID = "posted-earlier", "posted-earlier"
-	if err := repo.CreateWithBilling(ctx, &peer.Log, &peer.Billing, nil); err != nil {
+	if err := repo.CreateWithBilling(WithRequestLedger(ctx, repo.backup.LedgerID()), &peer.Log, &peer.Billing, nil); err != nil {
 		t.Fatal(err)
 	}
 	metrics := NewChannelMetricRepo(db)
@@ -285,7 +285,7 @@ func TestPostgresInvalidSettlementWaitsForManualRepair(t *testing.T) {
 	repo, s := settlementFixture(t)
 	ctx := context.Background()
 	s.Billing.Status = "unrecognized"
-	if err := repo.CreateWithBilling(ctx, &s.Log, &s.Billing, nil); err == nil {
+	if err := repo.CreateWithBilling(WithRequestLedger(ctx, repo.backup.LedgerID()), &s.Log, &s.Billing, nil); err == nil {
 		t.Fatal("expected rejected billing status")
 	}
 	var job model.PendingSettlement

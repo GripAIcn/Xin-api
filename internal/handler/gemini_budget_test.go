@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -43,13 +43,21 @@ func TestGeminiThinkingConfigControlsUpstreamUsage(t *testing.T) {
 		budget           int
 		onlyIncompatible bool
 		providerChanged  bool
+		protoNames       bool
 	}{
 		{action: "generateContent"}, {action: "streamGenerateContent"},
 		{action: "generateContent", budget: 64}, {action: "streamGenerateContent", budget: 64},
-		{action: "generateContent", onlyIncompatible: true},
+		{action: "generateContent", protoNames: true},
+		{action: "streamGenerateContent", protoNames: true, budget: 64},
+		{action: "generateContent", onlyIncompatible: true, protoNames: true},
 		{action: "generateContent", providerChanged: true},
 	} {
-		t.Run(fmt.Sprintf("%s/%d/incompatible=%t/changed=%t", tc.action, tc.budget, tc.onlyIncompatible, tc.providerChanged), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%d/incompatible=%t/changed=%t/protoNames=%t", tc.action, tc.budget, tc.onlyIncompatible, tc.providerChanged, tc.protoNames), func(t *testing.T) {
+			includeThoughts := tc.budget > 0
+			parts := `[{"text":"ok"}]`
+			if includeThoughts {
+				parts = `[{"text":"start"},{"thought":true,"text":"summary","thoughtSignature":"c2ln"},{"text":"answer"}]`
+			}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct {
 					Config struct {
@@ -64,18 +72,19 @@ func TestGeminiThinkingConfigControlsUpstreamUsage(t *testing.T) {
 					return
 				}
 				budget := body.Config.Thinking.Budget
-				if budget == nil || *budget != tc.budget || body.Config.Thinking.Include == nil || *body.Config.Thinking.Include {
+				if budget == nil || *budget != tc.budget || body.Config.Thinking.Include == nil || *body.Config.Thinking.Include != includeThoughts {
 					t.Errorf("lost thinking configuration: %+v", body)
 					return
 				}
 				thoughts := min(*budget, 12)
-				result := fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"thoughtsTokenCount":%d,"totalTokenCount":%d}}`, thoughts, 5+thoughts)
+				candidate := fmt.Sprintf(`"candidates":[{"content":{"parts":%s},"finishReason":"STOP"}]`, parts)
+				usage := fmt.Sprintf(`"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"thoughtsTokenCount":%d,"totalTokenCount":%d}`, thoughts, 5+thoughts)
 				if tc.action == "streamGenerateContent" {
 					w.Header().Set("Content-Type", "text/event-stream")
-					fmt.Fprintf(w, "data: %s\n\n", result)
+					fmt.Fprintf(w, "data: {%s,\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3}}\n\ndata: {%s}\n\n", candidate, usage)
 				} else {
 					w.Header().Set("Content-Type", "application/json")
-					io.WriteString(w, result)
+					fmt.Fprintf(w, "{%s,%s}", candidate, usage)
 				}
 			}))
 			defer upstream.Close()
@@ -94,11 +103,15 @@ func TestGeminiThinkingConfigControlsUpstreamUsage(t *testing.T) {
 				repo = changedGeminiProvider{current}
 			}
 			h := NewChatHandler(repo, offlinePriceTestCache(t), "test-ledger", time.Minute,
-				routing.NewWeightedRouter(nil, nil), priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, time.Second), adapters, inbound.NewRegistry(), logs, priceTestUser{}, nil, "", false, false)
+				routing.NewWeightedRouter(nil), priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, time.Second), adapters, inbound.NewRegistry(), logs, priceTestUser{}, nil, "", false, false)
 			w := streamTestWriter{httptest.NewRecorder()}
 			c, _ := gin.CreateTestContext(w)
 			c.Params = gin.Params{{Key: "model", Value: "m:" + tc.action}}
-			request := fmt.Sprintf(`{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":%d,"includeThoughts":false}}}`, tc.budget)
+			config := `"generationConfig":{"thinkingConfig":{"thinkingBudget":%d,"includeThoughts":%t}}`
+			if tc.protoNames {
+				config = `"generation_config":{"thinking_config":{"thinking_budget":%d,"include_thoughts":%t}}`
+			}
+			request := fmt.Sprintf(`{"contents":[{"parts":[{"text":"hi"}]}],`+config+"}", tc.budget, includeThoughts)
 			c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(request))
 			c.Set(middleware.CtxUserIDKey, int64(10))
 			c.Set(middleware.CtxAPIKeyIDKey, int64(20))
@@ -112,6 +125,24 @@ func TestGeminiThinkingConfigControlsUpstreamUsage(t *testing.T) {
 			want := 3 + min(tc.budget, 12)
 			if w.Code != http.StatusOK || logs.billing == nil || logs.billing.OutputTokens != int64(want) || logs.billing.SettleCost.String() != fmt.Sprint(want) {
 				t.Fatalf("status %d, billed %+v, want %d", w.Code, logs.billing, want)
+			}
+			raw := w.Body.String()
+			if tc.action == "streamGenerateContent" {
+				first, _, _ := strings.Cut(raw, "\n\n")
+				raw = strings.TrimPrefix(first, "data: ")
+			}
+			var response struct {
+				Candidates []struct {
+					Content struct{ Parts []map[string]any }
+				}
+			}
+			var expected []map[string]any
+			if err := json.Unmarshal([]byte(parts), &expected); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(raw), &response); err != nil || len(response.Candidates) != 1 ||
+				!reflect.DeepEqual(response.Candidates[0].Content.Parts, expected) {
+				t.Fatalf("Gemini parts changed: %s", raw)
 			}
 		})
 	}

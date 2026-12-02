@@ -159,7 +159,7 @@ func (cb *CircuitBreaker) RecoveryLoop(ctx context.Context, interval time.Durati
 
 // 恢复以账库中的熔断时间为准，也能接手升级前只写入旧 Redis 键的已熔断渠道。
 func (cb *CircuitBreaker) recover(ctx context.Context) {
-	if err := cb.channelRepo.RecoverCircuits(ctx, cb.cfg.RecoveryInterval); err != nil && ctx.Err() == nil {
+	if err := cb.channelRepo.RecoverCircuits(postgresql.WithRequestLedger(ctx, cb.ledgerID), cb.cfg.RecoveryInterval); err != nil && ctx.Err() == nil {
 		log.Printf("[CB] recover open circuits: %v", err)
 	}
 }

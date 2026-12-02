@@ -154,9 +154,17 @@ docker volume inspect xin-api_postgres_data
 
 ## Day-to-Day Operations
 
+### Rolling upgrades and model pricing
+
+The upgraded gateway installs the price-binding foreign key and deletion guard before accepting requests. The database applies these protections to older writers too. Explicitly unbind or rebind live models before deleting their plan. During a rolling upgrade, send model edits to upgraded instances so all administrators get concurrent-edit checks.
+
+Omit `model_price_id` and `ratio` on a model edit to preserve its pricing. To change either field, read the model's direct binding and multiplier and submit them alongside the requested change as `"expected_pricing":{"model_price_id":7,"ratio":2}`. An expected plan ID of zero means the model currently has no direct binding. On business code `40901`, re-read the model and confirm the change against the new values. Model creation retains its existing parameters.
+
 ### Upgrading settlement recovery
 
 Each PostgreSQL ledger stores its UUID in `settlement_ledgers`. Gateways for the same ledger share it. Foreground enqueue, Redis handoff, and the final PostgreSQL debit verify ownership. Keep the UUID when restoring the same ledger for disaster recovery. For an independent full clone, keep all gateways stopped on the copy, run `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1`, then start the upgraded gateway. The copy retains source-ledger jobs for inspection and processes only its own. Older gateways lack this check.
+
+A running upgraded gateway rejects new data-plane requests if its connection switches to a different ledger UUID. Restart it to serve the new ledger. Requests forwarded before the switch remain charged to their original ledger, using its Redis queue when necessary.
 
 Pending PostgreSQL rows from earlier versions, including old writers during a rolling upgrade, can have a null ledger ID. The upgraded gateway retains them and logs their count at startup. After retiring all old instances, list the remaining rows with `SELECT request_id FROM pending_settlements WHERE ledger_id IS NULL`. On the original ledger or its disaster-recovery replacement, verify ownership against gateway logs or billing records. Claim each verified row with `docker compose exec app ./xin-api claim-legacy-pg-settlement LEDGER_UUID REQUEST_ID`. In an independent copy, leave the source ledger's historical jobs for the source to process. For a backup predating `settlement_ledgers`, startup generates a UUID and keeps historical jobs pending verification.
 

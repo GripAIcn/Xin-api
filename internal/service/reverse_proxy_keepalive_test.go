@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -269,5 +270,20 @@ func TestResetTimerNilSafe(t *testing.T) {
 	}
 	if isTimeoutErr(nil) || isTimeoutErr(errors.New("boom")) {
 		t.Fatal("非超时错误不应判定为超时")
+	}
+}
+
+func TestForwardUpstreamErrorBodyIsBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(strings.Repeat("x", maxCapturedResponseBytes+100)))
+	}))
+	defer srv.Close()
+	ctx, _ := newTestContext()
+	res, err := NewStreamProxy(time.Second, 0, 0).Forward(ctx, testChannel(srv), testUpstreamRequest(), fakeAdapter{}, "model", nil, true)
+	var upstream *UpstreamError
+	if !errors.As(err, &upstream) || res.StatusCode != http.StatusTooManyRequests || len(res.ResponseBody) > maxCapturedResponseBytes ||
+		!json.Valid(upstream.Body) || string(res.ResponseBody) != string(upstream.Body) {
+		t.Fatalf("status=%d, error=%v, captured bytes=%d", res.StatusCode, err, len(res.ResponseBody))
 	}
 }

@@ -143,7 +143,14 @@ export interface ChannelTestResult {
 export type ChannelModelStatus = 'active' | 'disabled'
 
 // 渠道下的可用模型（渠道 × 模型）：name 为对外（逻辑）模型名，upstream_model 为上游真实模型名
-export interface ChannelModel {
+export interface EffectiveModelPrice {
+  price_source?: 'direct' | 'inherited' | 'unbound'
+  effective_price_id?: number
+  effective_price_name?: string
+  effective_price_status?: string
+}
+
+export interface ChannelModel extends EffectiveModelPrice {
   id: number
   channel_id: number
   name: string
@@ -175,6 +182,7 @@ export interface CreateChannelModelRequest {
 }
 
 export interface UpdateChannelModelRequest {
+  expected_pricing?: { model_price_id: number; ratio: number }
   name: string
   upstream_model: string
   context_length?: number
@@ -183,7 +191,7 @@ export interface UpdateChannelModelRequest {
   status?: ChannelModelStatus
   // 绑定的价格方案 id（缺省=不改变绑定 / 0=解绑 / >0=绑定）
   model_price_id?: number
-  // 计费倍率：1=官方价，0.8=八折；选择计价表但未填时默认 1
+  // 计费倍率：编辑时缺省保留原值
   ratio?: number
 }
 
@@ -194,7 +202,7 @@ export interface UpdateChannelModelStatusRequest {
 // === 模型管理（按逻辑模型名聚合）===
 
 // 逻辑模型在某渠道下的明细行（GET /v1/admin/models 的 channels 元素）
-export interface ModelChannelEntry {
+export interface ModelChannelEntry extends EffectiveModelPrice {
   model_id: number
   channel_id: number
   channel_name: string

@@ -29,7 +29,7 @@ func lockSettlementLedger(tx *gorm.DB, expected string) (string, error) {
 		return "", err
 	}
 	if expected != "" && ledger.LedgerID != expected {
-		return "", errors.New("settlement ledger UUID changed")
+		return "", ErrLedgerChanged
 	}
 	return ledger.LedgerID, nil
 }
@@ -62,6 +62,11 @@ func enqueueSettlements(ctx context.Context, db *gorm.DB, expected string, jobs 
 // CreateWithBilling 在任何可能被余额行锁阻塞的操作之前单独提交快照。
 // 快照以请求 ID 去重，多个服务实例和重启后的恢复任务共用同一入账事务。
 func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog, bill *model.BillingRecord, payload *model.RequestPayload) error {
+	owner := requestLedger(ctx)
+	// A Redis fallback needs a proven origin even when PostgreSQL is unreachable.
+	if r.backup != nil && r.backup.LedgerID() != owner {
+		return fmt.Errorf("consumption has no matching authenticated ledger: %w", ErrLedgerChanged)
+	}
 	now := time.Now()
 	snapshot := settlementSnapshot{Log: *entry, Billing: *bill, Payload: payload}
 	if snapshot.Log.CreatedAt.IsZero() {
@@ -73,7 +78,7 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 		return err
 	}
 	job := model.PendingSettlement{RequestID: entry.RequestID, Snapshot: data}
-	conflicts, err := enqueueSettlements(ctx, r.db, r.backup.LedgerID(), []model.PendingSettlement{job})
+	conflicts, err := enqueueSettlements(ctx, r.db, owner, []model.PendingSettlement{job})
 	if err != nil {
 		return r.backup.store(ctx, &snapshot, err)
 	}
@@ -88,7 +93,7 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 	if settled == nil {
 		// 恢复任务可能刚好在前台入队后完成扣款并删除了任务。
 		settled = &snapshot
-		if err := readSettled(r.db.WithContext(ctx), settled); err != nil {
+		if err := onRequestLedger(ctx, r.db, func(tx *gorm.DB) error { return readSettled(tx, settled) }); err != nil {
 			return err
 		}
 	}
@@ -158,7 +163,11 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 	var owner string
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
-		owner, err = lockSettlementLedger(tx, r.backup.LedgerID())
+		expected := requestLedger(ctx)
+		if expected == "" {
+			expected = r.backup.LedgerID()
+		}
+		owner, err = lockSettlementLedger(tx, expected)
 		if err != nil {
 			return err
 		}
@@ -204,7 +213,7 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 	})
 	if err != nil {
 		if raw != nil && permanentSettlementError(err) {
-			mark := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
+			mark := requestRows(WithRequestLedger(ctx, owner), r.db).Model(&model.PendingSettlement{}).
 				Where("request_id = ? AND ledger_id = ? AND snapshot = ? AND last_error IS NULL", requestID, owner, raw).Update("last_error", err.Error())
 			if mark.Error != nil {
 				return nil, errors.Join(err, mark.Error)
@@ -216,7 +225,7 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 	if settled != nil && settled.Payload != nil {
 		// Optional diagnostics may time out independently after the debit commits.
 		settled.Payload.CreatedAt = settled.Log.CreatedAt
-		if err := r.CreatePayload(ctx, settled.Payload); err != nil {
+		if err := r.CreatePayload(WithRequestLedger(ctx, owner), settled.Payload); err != nil {
 			log.Printf("[billing] write request payload %s: %v", requestID, err)
 		}
 	}

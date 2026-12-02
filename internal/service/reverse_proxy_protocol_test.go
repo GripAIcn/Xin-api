@@ -167,37 +167,50 @@ func (s signalEOF) Read([]byte) (int, error) {
 }
 
 func TestShutdownPreservesReadAheadUsageWithBlockedClient(t *testing.T) {
-	for _, failWrite := range []bool{false, true} {
-		name := "request cancelled"
-		if failWrite {
-			name = "socket closed"
-		}
-		t.Run(name, func(t *testing.T) {
-			upstreamRead := make(chan struct{})
-			stream := streamResponse(
-				`{"choices":[{"delta":{"content":"output"}}]}`,
-				`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":42}}`,
-				"[DONE]",
-			)
-			stream.Body = io.NopCloser(io.MultiReader(stream.Body, signalEOF{upstreamRead}))
-			_, recorder := newTestContext()
-			reqCtx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			writer := &blockedStreamWriter{closeNotifyRecorder: recorder, upstreamRead: upstreamRead, failWrite: failWrite}
-			writer.stop = func() {
-				if !failWrite {
-					cancel()
-					close(recorder.ch)
+	for _, tc := range []struct {
+		name              string
+		adapter           adapter.AdapterFactory
+		events            []string
+		output, reasoning int64
+	}{
+		{"OpenAI", adapter.NewOpenAIAdapter, []string{
+			`{"choices":[{"delta":{"content":"output"}}]}`,
+			`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":42}}`,
+			"[DONE]",
+		}, 42, 0},
+		{"Gemini", adapter.NewGeminiAdapter, []string{
+			`{"candidates":[{"content":{"parts":[{"text":"output"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}}`,
+			`{"usageMetadata":{"thoughtsTokenCount":90,"totalTokenCount":105}}`,
+		}, 93, 90},
+	} {
+		for _, failWrite := range []bool{false, true} {
+			name := "request cancelled"
+			if failWrite {
+				name = "socket closed"
+			}
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				upstreamRead := make(chan struct{})
+				stream := streamResponse(tc.events...)
+				stream.Body = io.NopCloser(io.MultiReader(stream.Body, signalEOF{upstreamRead}))
+				_, recorder := newTestContext()
+				reqCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				writer := &blockedStreamWriter{closeNotifyRecorder: recorder, upstreamRead: upstreamRead, failWrite: failWrite}
+				writer.stop = func() {
+					if !failWrite {
+						cancel()
+						close(recorder.ch)
+					}
 				}
-			}
-			ctx, _ := gin.CreateTestContext(writer)
-			ctx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/", nil)
+				ctx, _ := gin.CreateTestContext(writer)
+				ctx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/", nil)
 
-			res, err := NewStreamProxy(time.Second, 0, 0).forwardStream(ctx, stream, adapter.NewOpenAIAdapter(), "test", pingEncoder, false)
-			if err != nil || !res.IsCancelled || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != 42 || writer.writes != 1 {
-				t.Fatalf("usage after shutdown = %+v, writes=%d, err=%v", res, writer.writes, err)
-			}
-		})
+				res, err := NewStreamProxy(time.Second, 0, 0).forwardStream(ctx, stream, tc.adapter(), "test", pingEncoder, false)
+				if err != nil || !res.IsCancelled || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != tc.output || res.ReasoningTokens != tc.reasoning || writer.writes != 1 {
+					t.Fatalf("usage after shutdown = %+v, writes=%d, err=%v", res, writer.writes, err)
+				}
+			})
+		}
 	}
 }
 
@@ -211,6 +224,11 @@ func TestGeminiUsageBeforeWithAndAfterStop(t *testing.T) {
 		{"before", []string{"{" + usage + "}", "{" + stop + "}"}},
 		{"with", []string{"{" + stop + "," + usage + "}"}},
 		{"after", []string{"{" + stop + "}", "{" + usage + "}"}},
+		{"stage at STOP, repeated partial trailer", []string{
+			"{" + stop + `,"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"totalTokenCount":15}}`,
+			`{"usageMetadata":{"thoughtsTokenCount":90,"totalTokenCount":105}}`,
+			"{" + usage + "}", "[DONE]",
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, w := newTestContext()
@@ -223,6 +241,18 @@ func TestGeminiUsageBeforeWithAndAfterStop(t *testing.T) {
 				t.Fatalf("terminal usage not delivered before DONE: %s", body)
 			}
 		})
+	}
+}
+
+func TestGeminiFinalUsageCanClearProvisionalDetails(t *testing.T) {
+	ctx, _ := newTestContext()
+	events := streamResponse(
+		`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4,"candidatesTokenCount":3,"thoughtsTokenCount":90}}`,
+		`{"usageMetadata":{"cachedContentTokenCount":0,"candidatesTokenCount":5,"thoughtsTokenCount":0}}`,
+	)
+	res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, events, adapter.NewGeminiAdapter(), "test", nil, false)
+	if err != nil || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != 5 || res.CachedInputTokens != 0 || res.ReasoningTokens != 0 {
+		t.Fatalf("Gemini corrected result=%+v, err=%v", res, err)
 	}
 }
 

@@ -64,13 +64,17 @@ func TestBreakersIsolateSharedRedisAndRecoverLegacyOpenChannels(t *testing.T) {
 	makeBreaker := func() (*CircuitBreaker, *gorm.DB) {
 		t.Helper()
 		db := testutil.NewIsolatedPostgres(t)
-		if err := db.AutoMigrate(&model.Channel{}); err != nil {
+		if err := db.AutoMigrate(&model.Channel{}, &model.SettlementLedger{}); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.Create(&model.Channel{ID: 1, Name: "primary", Provider: "openai", Protocol: model.StringArray{"chat"}}).Error; err != nil {
 			t.Fatal(err)
 		}
-		return NewCircuitBreaker(cache, postgresql.NewChannelRepo(db), cfg, uuid.NewString()), db
+		ledger := model.SettlementLedger{Slot: 1, LedgerID: uuid.NewString()}
+		if err := db.Create(&ledger).Error; err != nil {
+			t.Fatal(err)
+		}
+		return NewCircuitBreaker(cache, postgresql.NewChannelRepo(db), cfg, ledger.LedgerID), db
 	}
 	a, dbA := makeBreaker()
 	b, _ := makeBreaker()
@@ -98,6 +102,9 @@ func TestBreakersIsolateSharedRedisAndRecoverLegacyOpenChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.recover(ctx)
+	// An instance still bound to B whose PostgreSQL endpoint now reaches A.
+	stale := NewCircuitBreaker(cache, postgresql.NewChannelRepo(dbA), cfg, b.ledgerID)
+	stale.recover(ctx)
 	if healthy, _ := a.IsHealthy(ctx, 1); healthy {
 		t.Fatal("other ledger recovered A")
 	}

@@ -84,7 +84,8 @@ func (r *userRepo) GetIdByUsername(ctx context.Context, username string) (*model
 }
 
 func (r *userRepo) GetByID(ctx context.Context, id uint) (*model.User, error) {
-	user, err := gorm.G[model.User](r.db).Where("id = ?", id).First(ctx)
+	var user model.User
+	err := requestRows(ctx, r.db).First(&user, id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
