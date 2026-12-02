@@ -40,7 +40,7 @@ type ChannelRepo interface {
 	// GetModelByName 按 (channel_id, name) 查询渠道模型记录（软删记录不返回），用于判重
 	GetModelByName(ctx context.Context, channelID int64, name string) (*model.Model, error)
 	// ResolveModelRoute 在同一快照中读取可用渠道、模型映射、单价及倍率。
-	ResolveModelRoute(ctx context.Context, channelID int64, name string) (*model.ModelRoute, error)
+	ResolveModelRoute(ctx context.Context, channelID int64, name, accountCurrency string) (*model.ModelRoute, error)
 	// CreateModel 为渠道新增模型（渠道 × 模型）
 	CreateModel(ctx context.Context, m *model.Model) error
 	// CreateModelWithBinding 为渠道新增模型，并在同一事务内维护价格方案绑定
@@ -220,11 +220,11 @@ const modelPricingFrom = ` FROM models routed
 		(SELECT b.id FROM models m
 		 JOIN channels owner ON owner.id = m.channel_id AND owner.deleted_at IS NULL
 		 JOIN model_price_bindings b ON b.model_id = m.id AND b.deleted_at IS NULL
-		 LEFT JOIN model_prices p ON p.id = b.model_price_id
+		 LEFT JOIN model_prices p ON p.id = b.model_price_id AND p.tier_min_input_tokens = 0 AND p.service_mode = 'standard'
 		 WHERE m.name = routed.name AND m.deleted_at IS NULL
 		 ORDER BY CASE WHEN p.status = 'active' THEN 0 ELSE 1 END, b.id DESC LIMIT 1)
 	)
-	LEFT JOIN model_prices price ON price.id = binding.model_price_id`
+	LEFT JOIN model_prices price ON price.id = binding.model_price_id AND price.tier_min_input_tokens = 0 AND price.service_mode = 'standard'`
 
 const routeEnabled = `routed.status = 'active' AND ch.status = 'active'`
 const priceAvailable = `(binding.id IS NULL OR COALESCE(price.status = 'active', false))`
@@ -232,29 +232,53 @@ const effectiveRouteRatio = `CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1
 const modelRouteFrom = modelPricingFrom + ` WHERE routed.deleted_at IS NULL AND ` + routeEnabled
 
 // ResolveModelRoute 在同一份数据库快照中验证候选渠道并读取映射、倍率和单价。
-func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, name string) (*model.ModelRoute, error) {
-	var row struct {
+func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, name, accountCurrency string) (*model.ModelRoute, error) {
+	var rows []struct {
 		model.Channel
 		model.PriceSnapshot
-		UpstreamModel string
-		BindingID     *int64
-		PriceStatus   *string
+		Rule              model.PriceRule `gorm:"embedded;embeddedPrefix:rule_"`
+		UpstreamModel     string
+		BindingID         *int64
+		PriceStatus       *string
+		RouteCapabilities model.StringArray `gorm:"column:route_capabilities;type:text[]"`
+		RuleConsistent    bool
+		RouteExchangeRate *model.Money
 	}
 	guard, args := ledgerCondition(ctx)
 	result := r.db.WithContext(ctx).Raw(`
-		SELECT ch.*, routed.upstream_model, binding.id AS binding_id, price.status AS price_status,
-		       price.input_price, price.output_price, price.cached_input_price, price.cache_creation_price,
-		       price.currency, `+effectiveRouteRatio+` AS ratio
-		`+modelRouteFrom+` AND routed.channel_id = ? AND routed.name = ? AND `+guard, append([]any{channelID, name}, args...)...).Scan(&row)
+        SELECT ch.*, routed.upstream_model, routed.capabilities AS route_capabilities, binding.id AS binding_id, price.status AS price_status,
+            price.input_price, price.output_price, price.cached_input_price, price.cache_creation_price,
+            price.currency, fx.rate AS route_exchange_rate, `+effectiveRouteRatio+` AS ratio,
+            (rule.currency = price.currency AND rule.status = price.status) AS rule_consistent,
+            rule.tier_min_input_tokens AS rule_tier_min_input_tokens, rule.service_mode AS rule_service_mode,
+            rule.mode_multiplier AS rule_mode_multiplier, rule.input_price AS rule_input_price,
+            rule.output_price AS rule_output_price, rule.cached_input_price AS rule_cached_input_price,
+            rule.cache_creation_price AS rule_cache_creation_price, rule.cache_write_short_price AS rule_cache_write_short_price,
+            rule.cache_write_long_price AS rule_cache_write_long_price
+        `+modelPricingFrom+` LEFT JOIN model_prices rule ON `+priceGroupColumn(r.db, "rule.name")+` = price.name
+        LEFT JOIN exchange_rates fx ON fx.from_currency = UPPER(TRIM(COALESCE(NULLIF(price.currency, ''), NULLIF(?, ''), 'USD')))
+            AND fx.to_currency = 'CNY'
+        WHERE routed.deleted_at IS NULL AND `+routeEnabled+` AND routed.channel_id = ? AND routed.name = ? AND `+guard+
+		` ORDER BY rule.tier_min_input_tokens,rule.service_mode`, append([]any{accountCurrency, channelID, name}, args...)...).Scan(&rows)
 	if result.Error != nil {
 		return nil, result.Error
 	}
-	if result.RowsAffected == 0 {
+	if len(rows) == 0 {
 		return nil, gorm.ErrRecordNotFound
 	}
-	route := &model.ModelRoute{Channel: row.Channel, UpstreamModel: row.UpstreamModel}
+	row := &rows[0]
+	route := &model.ModelRoute{Channel: row.Channel, UpstreamModel: row.UpstreamModel, Capabilities: row.RouteCapabilities, ExchangeRateChecked: true, ExchangeRate: row.RouteExchangeRate}
 	if row.BindingID != nil {
 		if row.PriceStatus == nil || *row.PriceStatus != model.ModelPriceStatusActive {
+			return nil, ErrPriceUnavailable
+		}
+		for _, r := range rows {
+			if !r.RuleConsistent {
+				return nil, ErrPriceUnavailable
+			}
+			row.Rules = append(row.Rules, r.Rule)
+		}
+		if err := model.ValidatePriceRules(row.Rules); err != nil {
 			return nil, ErrPriceUnavailable
 		}
 		route.Price = &row.PriceSnapshot
@@ -351,17 +375,30 @@ func setModelPrice(tx *gorm.DB, modelID int64, priceID *int64) error {
 	if err := tx.Model(&model.ModelPriceBinding{}).Where("model_id = ?", modelID).Pluck("model_price_id", &current).Error; err != nil {
 		return err
 	}
-	if *priceID > 0 {
-		var plan model.ModelPrice
-		err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("status").Take(&plan, *priceID).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrPriceUnavailable
-		}
-		if err != nil {
+	ids := []int64{}
+	if current > 0 {
+		ids = append(ids, current)
+	}
+	if *priceID > 0 && *priceID != current {
+		ids = append(ids, *priceID)
+	}
+	if len(ids) > 0 {
+		var entries []model.ModelPrice
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id", "status").Where(priceAnchor).
+			Where("id IN ?", ids).Order("id").Find(&entries).Error; err != nil {
 			return err
 		}
-		if current != *priceID && plan.Status != model.ModelPriceStatusActive {
-			return ErrPriceUnavailable
+		if *priceID > 0 {
+			available := false
+			for _, entry := range entries {
+				if entry.ID == *priceID && (current == *priceID || entry.Status == model.ModelPriceStatusActive) {
+					available = true
+					break
+				}
+			}
+			if !available {
+				return ErrPriceUnavailable
+			}
 		}
 	}
 	if current == *priceID {
@@ -417,8 +454,11 @@ func (r *channelRepo) ListModelCatalog(ctx context.Context) ([]model.ModelCatalo
 	}
 	guard, args := ledgerCondition(ctx)
 	err := r.db.WithContext(ctx).Raw(`SELECT DISTINCT routed.name,
-		CASE WHEN binding.id IS NULL OR (price.input_price = 0 AND price.output_price = 0
-			AND price.cached_input_price = 0 AND price.cache_creation_price = 0)
+		CASE WHEN binding.id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM model_prices r WHERE `+priceGroupColumn(r.db, "r.name")+` = price.name AND r.service_mode = 'standard'
+            AND (r.input_price > 0 OR r.output_price > 0 OR r.cached_input_price > 0 OR
+            COALESCE(r.cache_write_short_price,r.cache_creation_price) > 0 OR
+            COALESCE(r.cache_write_long_price,r.cache_creation_price) > 0))
 			THEN 0 ELSE `+effectiveRouteRatio+` END AS paid_ratio
 		`+routableModelsFrom+` AND `+guard+` ORDER BY routed.name, paid_ratio`, args...).Scan(&rows).Error
 	if err != nil {

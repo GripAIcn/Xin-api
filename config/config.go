@@ -52,7 +52,8 @@ type AdminConfig struct {
 
 // BillingConfig 计费配置
 type BillingConfig struct {
-	USDCNYRate float64 // USD→CNY 结算汇率初始值
+	StatementPeriods BillingPeriods
+	USDCNYRate       float64 // USD→CNY 结算汇率初始值
 }
 
 // CacheConfig 缓存配置
@@ -92,6 +93,11 @@ func Load() *Config {
 		log.Println("[CONFIG] [INFO] Successfully loaded .env file")
 	}
 
+	periods, err := ParseBillingPeriods(os.Getenv("BILLING_STATEMENT_PERIODS"))
+	if err != nil {
+		log.Fatalf("[CONFIG] invalid BILLING_STATEMENT_PERIODS: %v", err)
+	}
+
 	// 2. 统一组装并返回强类型配置实例
 	return &Config{
 		JWT: JWTConfig{
@@ -127,7 +133,8 @@ func Load() *Config {
 			ResponseBody: getEnvToBool("LOG_RESPONSE_BODY", false),
 		},
 		Billing: BillingConfig{
-			USDCNYRate: getEnvToFloat("USD_CNY_RATE", 7.2),
+			StatementPeriods: periods,
+			USDCNYRate:       getEnvToFloat("USD_CNY_RATE", 7.2),
 		},
 		Admin: AdminConfig{
 			InitPassword: getEnv("ADMIN_INIT_PASSWORD", ""),

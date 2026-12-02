@@ -36,14 +36,14 @@ type ResponseEncoder interface {
 	KeepaliveEvent() []byte
 }
 
-// 同协议响应可直接编码原文，保留供应商特有的分段和签名。计量始终使用规范响应。
+// 同协议响应保留供应商特有的分段和签名。计量保留上游原始字段的存在性。
 type nativeResponseEncoder interface {
 	Name() string
 	EncodeNativeResponse(body []byte, externalModel string, stream bool) ([]byte, error)
 }
 
 func matchingNativeEncoder(encoder ResponseEncoder, provider string) nativeResponseEncoder {
-	if native, ok := encoder.(nativeResponseEncoder); ok && native.Name() == provider {
+	if native, ok := encoder.(nativeResponseEncoder); ok && (native.Name() == provider || provider == "openai_responses" && native.Name() == "responses") {
 		return native
 	}
 	return nil
@@ -51,23 +51,38 @@ func matchingNativeEncoder(encoder ResponseEncoder, provider string) nativeRespo
 
 // ForwardResult 单次转发的上游信息快照
 type ForwardResult struct {
-	StatusCode          int    // 上游/本地 HTTP 状态码
-	UpstreamReqID       string // 上游请求 ID
-	InputTokens         int64
-	OutputTokens        int64
-	CachedInputTokens   int64
-	CacheCreationTokens int64
-	ReasoningTokens     int64
-	HasUsage            bool  // 是否成功解析到上游 usage
-	TTFTMs              int64 // 首 token 延迟（毫秒）
-	LatencyMs           int64 // 总耗时（毫秒）
-	FinishReason        string
-	IsStream            bool
-	IsCancelled         bool
-	CancelledBy         string // "client" 或 "upstream"
-	StreamErr           error  // 流失败原因；已收到的用量仍可独立结算
-	ResponseBody        []byte // 转换后写回客户端的响应原文（仅在开启采集时填充）
-	streamDone          bool   // 适配器把各协议的正常结束统一转换为 [DONE]
+	ModeProvider                 string
+	RequestedMode                *string
+	ReportedMode                 *string
+	CacheWriteShortTokens        *int64
+	CacheWriteLongTokens         *int64
+	CacheWriteUnclassifiedTokens *int64
+	HasInputTokens               bool
+	HasOutputTokens              bool
+	UsageIssue                   string
+	UsageEvidence                UsageEvidence
+	ConsumptionPossible          bool
+	StatusCode                   int    // 上游/本地 HTTP 状态码
+	UpstreamReqID                string // 上游请求 ID
+	InputTokens                  int64
+	OutputTokens                 int64
+	CachedInputTokens            int64
+	CacheCreationTokens          int64
+	ReasoningTokens              int64
+	HasUsage                     bool  // 是否成功解析到上游 usage
+	TTFTMs                       int64 // 首 token 延迟（毫秒）
+	LatencyMs                    int64 // 总耗时（毫秒）
+	FinishReason                 string
+	IsStream                     bool
+	IsCancelled                  bool
+	CancelledBy                  string // "client" 或 "upstream"
+	StreamErr                    error  // 流失败原因；已收到的用量仍可独立结算
+	ResponseBody                 []byte // 转换后写回客户端的响应原文（仅在开启采集时填充）
+	streamDone                   bool   // 适配器把各协议的正常结束统一转换为 [DONE]
+	untrustedInput               bool   // input totals and cache components are not independently usable
+	untrustedOutput              bool
+	sawModeEnvelope              bool
+	invalidModeEnvelope          bool
 }
 
 // maxCapturedResponseBytes 单次请求最多保留的响应原文字节数，避免流式响应无限膨胀
@@ -113,7 +128,12 @@ func (p *StreamProxy) Forward(
 	externalModel string,
 	encoder ResponseEncoder,
 	captureResponseBody bool,
-) (*ForwardResult, error) {
+) (sent *ForwardResult, sendErr error) {
+	defer func() {
+		if sent != nil {
+			sent.captureRequestedMode(adpt.Name(), upReq.Body)
+		}
+	}()
 	start := time.Now()
 	upstreamURL := joinUpstreamURL(channel.BaseURL, upReq.Endpoint)
 
@@ -137,7 +157,7 @@ func (p *StreamProxy) Forward(
 		return &ForwardResult{StatusCode: http.StatusBadGateway, LatencyMs: latency}, err
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return p.forwardStream(c, resp, adpt, externalModel, encoder, captureResponseBody)
+		return p.forwardStream(c, resp, adpt, externalModel, encoder, captureResponseBody, upReq.MeteringOptions)
 	}
 
 	// 正常和错误响应都受独立的读取期限保护，已知错误状态仍可用于跨渠道重试。
@@ -156,10 +176,20 @@ func (p *StreamProxy) Forward(
 			UpstreamReqID: extractUpstreamReqID(resp),
 			LatencyMs:     time.Since(start).Milliseconds(),
 		}
+		if adpt.Name() == "openai_responses" && readErr == nil && json.Valid(respBody) {
+			result.UsageEvidence.MeteringOptions = upReq.MeteringOptions
+			result.observeUsage(adpt.Name(), respBody)
+			result.finishUsage(adpt.Name())
+			result.ConsumptionPossible = result.HasInputTokens || result.HasOutputTokens || result.UsageIssue != ""
+		}
 		if captureResponseBody {
 			result.ResponseBody = respBody
 		}
-		return result, &UpstreamError{StatusCode: resp.StatusCode, Body: respBody}
+		upstreamErr := &UpstreamError{StatusCode: resp.StatusCode, Body: respBody}
+		if result.ConsumptionPossible {
+			result.StreamErr = upstreamErr
+		}
+		return result, upstreamErr
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
@@ -169,27 +199,37 @@ func (p *StreamProxy) Forward(
 			UpstreamReqID: extractUpstreamReqID(resp),
 			LatencyMs:     time.Since(start).Milliseconds(),
 		}
+		result.ConsumptionPossible = true
 		if readCtx.Err() != nil {
 			result.StatusCode = http.StatusGatewayTimeout
-			return result, &ErrUpstreamTimeout{Stage: "body", Err: err}
+			err = &ErrUpstreamTimeout{Stage: "body", Err: err}
 		}
+		result.StreamErr = err
 		return result, err
 	}
+	result := &ForwardResult{
+		StatusCode: http.StatusOK, UpstreamReqID: extractUpstreamReqID(resp),
+		LatencyMs: time.Since(start).Milliseconds(),
+	}
+	result.UsageEvidence.MeteringOptions = upReq.MeteringOptions
+	result.ConsumptionPossible = true
+	result.observeUsage(adpt.Name(), respBody)
+	defer result.finishUsage(adpt.Name())
 	converted, err := adpt.ConvertResponse(respBody, externalModel)
 	if err != nil {
-		return &ForwardResult{
-			StatusCode:    http.StatusOK,
-			UpstreamReqID: extractUpstreamReqID(resp),
-			LatencyMs:     time.Since(start).Milliseconds(),
-		}, err
+		result.StreamErr = err
+		if len(converted) == 0 {
+			return result, err
+		}
 	}
 
-	// 写回客户端前按入站协议再编码（计费元信息仍从 OpenAI 格式字节解析）
+	// 写回客户端前按入站协议编码，计费使用已经采集的上游原始用量。
 	mout := converted
 	if native := matchingNativeEncoder(encoder, adpt.Name()); native != nil {
 		mout, err = native.EncodeNativeResponse(respBody, externalModel, false)
 		if err != nil {
-			return &ForwardResult{StatusCode: http.StatusBadGateway}, err
+			result.StreamErr = err
+			return result, err
 		}
 	} else if encoder != nil {
 		if encoded, encErr := encoder.EncodeResponse(converted); encErr == nil {
@@ -198,22 +238,17 @@ func (p *StreamProxy) Forward(
 	}
 	c.Data(http.StatusOK, "application/json", mout)
 
-	result := &ForwardResult{
-		StatusCode:    http.StatusOK,
-		UpstreamReqID: extractUpstreamReqID(resp),
-		LatencyMs:     time.Since(start).Milliseconds(),
-	}
 	if captureResponseBody {
 		result.ResponseBody = mout
 	}
-	// 解析转换后的 OpenAI 格式 body（字段缺失不影响结果，仅作为兜底/计费信息）
+	// 规范响应提供各协议共用的完成原因与请求标识。
 	result.mergeMeta(parseOpenAIMeta(converted), false)
-	return result, nil
+	return result, result.StreamErr
 }
 
 // forwardStream 逐 SSE 事件读取上游流，经适配器转换后写回客户端，并采集转发信息
 // 上游读取放在独立 goroutine，主循环 select 三路：上游事件 / 下游保活定时器 / 上游静默看门狗
-func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt adapter.ProviderAdapter, externalModel string, encoder ResponseEncoder, captureResponseBody bool) (*ForwardResult, error) {
+func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt adapter.ProviderAdapter, externalModel string, encoder ResponseEncoder, captureResponseBody bool, metering adapter.MeteringOptions) (*ForwardResult, error) {
 	start := time.Now()
 	// 先设置 SSE 响应头，再写入状态码，避免头被提前提交导致 Content-Type 丢失
 	c.Header("Content-Type", "text/event-stream")
@@ -225,8 +260,10 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		StatusCode:    http.StatusOK,
 		UpstreamReqID: extractUpstreamReqID(resp),
 		IsStream:      true,
+		UsageEvidence: UsageEvidence{MeteringOptions: metering},
 	}
 
+	defer result.finishUsage(adpt.Name())
 	reader := bufio.NewReader(resp.Body)
 	type readEvent struct {
 		event []byte
@@ -290,6 +327,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			if result.streamDone || terminal || len(ev.event) == 0 {
 				continue
 			}
+			result.observeUsage(adpt.Name(), sseDataPayload(ev.event))
 			converted, err := adpt.ConvertStreamChunk(ev.event, externalModel)
 			if err != nil {
 				terminal = true
@@ -340,10 +378,13 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		var converted []byte
 		var err error
 		if len(ev.event) > 0 {
+			result.observeUsage(adpt.Name(), sseDataPayload(ev.event))
 			converted, err = adpt.ConvertStreamChunk(ev.event, externalModel)
 			if err != nil {
 				streamErr = err
-				return false
+				if len(converted) == 0 {
+					return false
+				}
 			}
 		}
 		if trailer != nil && trailer.AwaitingStreamUsage() {
@@ -370,6 +411,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			return false
 		}
 		if len(encoded) > 0 {
+			result.ConsumptionPossible = true
 			if !firstChunkWritten {
 				firstChunkWritten = true
 				result.TTFTMs = time.Since(start).Milliseconds()
@@ -393,6 +435,12 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 	})
 
 	result.LatencyMs = time.Since(start).Milliseconds()
+	var providerError *adapter.StreamError
+	if !result.streamDone && !errors.As(streamErr, &providerError) {
+		// A truncated 200 might already have incurred charges even if the
+		// provider had not yet delivered its first event or final usage.
+		result.ConsumptionPossible = true
+	}
 	switch {
 	case c.Request.Context().Err() != nil, disconnected, writeAborted:
 		result.IsCancelled = true
@@ -402,7 +450,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		result.IsCancelled = true
 		result.CancelledBy = model.CancelledByUpstream
 		result.StreamErr = streamErr
-		if encoder != nil {
+		if encoder != nil && !(native != nil && result.streamDone) {
 			status, code, message := StreamErrorDetails(streamErr)
 			event := encoder.EncodeStreamError(status, code, message)
 			capture(event)
@@ -535,23 +583,9 @@ func sseDataPayload(chunk []byte) []byte {
 	return nil
 }
 
-// openaiUsage 转换后（OpenAI 格式）响应中的 usage 字段
-type openaiUsage struct {
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
-	PromptTokensDetails *struct {
-		CachedTokens        int64 `json:"cached_tokens"`
-		CacheCreationTokens int64 `json:"cache_creation_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails *struct {
-		ReasoningTokens int64 `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
-}
-
 // openaiMeta 转换后（OpenAI 格式）响应/流式 chunk 中与计费相关的元信息
 type openaiMeta struct {
-	ID      string       `json:"id"`
-	Usage   *openaiUsage `json:"usage"`
+	ID      string `json:"id"`
 	Choices []struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -576,22 +610,6 @@ func (r *ForwardResult) mergeMeta(meta *openaiMeta, overrideID bool) {
 	}
 	if meta.ID != "" && (overrideID || r.UpstreamReqID == "") {
 		r.UpstreamReqID = meta.ID
-	}
-	if meta.Usage != nil {
-		r.OutputTokens = meta.Usage.CompletionTokens
-		if meta.Usage.CompletionTokensDetails != nil {
-			r.ReasoningTokens = meta.Usage.CompletionTokensDetails.ReasoningTokens
-		}
-		// 输入侧为 0 视为上游未上报输入用量（如 Anthropic 兼容代理缺少 message_start usage）：
-		// 不标记 HasUsage，让计费回落为按请求体估算，避免按 0 输入计费；输出用量仍保留
-		if meta.Usage.PromptTokens > 0 {
-			r.HasUsage = true
-			r.InputTokens = meta.Usage.PromptTokens
-			if meta.Usage.PromptTokensDetails != nil {
-				r.CachedInputTokens = meta.Usage.PromptTokensDetails.CachedTokens
-				r.CacheCreationTokens = meta.Usage.PromptTokensDetails.CacheCreationTokens
-			}
-		}
 	}
 	if len(meta.Choices) > 0 && meta.Choices[0].FinishReason != nil && *meta.Choices[0].FinishReason != "" {
 		r.FinishReason = *meta.Choices[0].FinishReason

@@ -12,6 +12,9 @@ const (
 	ModelStatusDisabled = "disabled" // 下架
 )
 
+// CapabilityCacheWrite30m12h selects a verified relay usage mapping on one channel/model.
+const CapabilityCacheWrite30m12h = "cache_write_30m_12h"
+
 // Model 渠道下的可用模型（渠道 × 模型），对应 models 表
 // 说明：对外（逻辑）模型名见 name，实际上游模型名见 upstream_model；某渠道存在一条记录即表示其支持该模型。
 type Model struct {
@@ -38,7 +41,11 @@ type Model struct {
 
 // ModelRoute 是一次转发使用的渠道、上游模型名和价格快照；Price 为空表示该模型未绑定价格。
 type ModelRoute struct {
+	Capabilities  StringArray
 	Channel       Channel
 	UpstreamModel string
 	Price         *PriceSnapshot
+	// A checked nil rate means the pair was absent in the price query.
+	ExchangeRateChecked bool
+	ExchangeRate        *Money
 }

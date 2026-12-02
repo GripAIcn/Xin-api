@@ -239,50 +239,55 @@ export interface ModelCatalogItem {
 
 export type ModelPriceStatus = 'active' | 'disabled'
 
-// 价格方案（model_prices）：单位 currency / 1M tokens
-export interface ModelPrice {
-  id: number
+export interface PriceRule {
+  tier_min_input_tokens: number
+  service_mode: string
+  mode_multiplier: string
+  input_price: string | null
+  output_price: string | null
+  cached_input_price: string | null
+  cache_creation_price: string | null
+  cache_write_short_price: string | null
+  cache_write_long_price: string | null
+}
+
+export interface PricePlanState {
   name: string
+  currency: string
+  status: ModelPriceStatus
+  rules: PriceRule[]
+}
+
+// 入口行保留兼容字段；完整价格由 rules 中的十进制字符串表示。
+export interface ModelPrice extends PricePlanState {
+  id: number
   input_price: number
   output_price: number
   cached_input_price: number
   cache_creation_price: number
-  currency: string
-  status: ModelPriceStatus
   created_at: string
   updated_at: string
 }
 
-// 价格方案 + 绑定模型数（GET /v1/prices 的元素）
 export interface ModelPriceWithCount extends ModelPrice {
   bound_count: number
 }
 
-export interface CreateModelPriceRequest {
-  name: string
-  input_price: number
-  output_price: number
-  cached_input_price: number
-  cache_creation_price: number
-  currency: string
-}
+export type CreateModelPriceRequest = Pick<PricePlanState, 'name' | 'currency' | 'rules'>
 
-export interface UpdateModelPriceRequest {
-  name: string
-  input_price: number
-  output_price: number
-  cached_input_price: number
-  cache_creation_price: number
-  currency: string
-  status?: ModelPriceStatus
+export interface UpdateModelPriceRequest extends CreateModelPriceRequest {
+  status: ModelPriceStatus
+  expected: PricePlanState
 }
 
 export interface UpdateModelPriceStatusRequest {
   status: ModelPriceStatus
+  expected: PricePlanState
 }
 
 // 绑定到某价格方案的「渠道 × 模型」明细（GET /v1/prices/:id/models 的元素）
 export interface PriceBoundModelEntry {
+  price_source: 'direct' | 'inherited'
   binding_id: number
   model_id: number
   channel_id: number
@@ -377,7 +382,26 @@ export interface PriceSnapshot {
 }
 
 // 计费明细（消费记录，来自 billing_records）
-export interface BillingDetail {
+export interface BillingBreakdown {
+  charged_items?: string
+  platform_items?: string
+  billing_mode?: string
+  pricing_basis?: string
+  reconciliation_result?: 'verified' | 'partial_charge' | 'zero_charge'
+  cache_write_short_tokens?: number
+  cache_write_long_tokens?: number
+  cache_write_unclassified_tokens?: number
+  cache_write_short_price?: string
+  cache_write_long_price?: string
+  cache_write_short_cost?: string
+  cache_write_long_cost?: string
+  cache_write_unclassified_cost?: string
+  input_price_exact?: string
+  output_price_exact?: string
+  cached_input_price_exact?: string
+}
+
+export interface BillingDetail extends BillingBreakdown {
   id: number
   request_id: string
   model: string
@@ -404,6 +428,12 @@ export interface BillingDetail {
 
 // 日志详情（GET /v1/logs/:id）
 export interface LogDetail extends LogItem {
+  awaiting_reconciliation?: boolean
+  requested_mode?: string
+  reported_mode?: string
+  cache_write_short_tokens?: number
+  cache_write_long_tokens?: number
+  cache_write_unclassified_tokens?: number
   upstream_model?: string
   provider?: string
   protocol?: string
@@ -457,7 +487,7 @@ export interface LogListQuery {
 export type BillingLogSource = 'consumption' | 'recharge' | 'refund'
 
 // 账单流水行（GET /v1/billing-logs 的 list 元素，后端扁平结构）
-export interface BillingLogItem {
+export interface BillingLogItem extends BillingBreakdown {
   id: number
   source: BillingLogSource
   request_id: string

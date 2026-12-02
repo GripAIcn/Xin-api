@@ -66,6 +66,7 @@ func (a *anthropicAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiK
 		Messages          []json.RawMessage `json:"messages"`
 		MaxTokens         *int              `json:"max_tokens"`
 		Stream            bool              `json:"stream"`
+		Speed             *string           `json:"speed"`
 		Temperature       *float64          `json:"temperature"`
 		TopP              *float64          `json:"top_p"`
 		Tools             json.RawMessage   `json:"tools"`
@@ -144,6 +145,9 @@ func (a *anthropicAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiK
 	}
 	if len(systemParts) > 0 {
 		out["system"] = strings.Join(systemParts, "\n\n")
+	}
+	if in.Speed != nil {
+		out["speed"] = *in.Speed
 	}
 	if in.Temperature != nil {
 		out["temperature"] = *in.Temperature

@@ -16,10 +16,31 @@ import (
 	"Xin-api/internal/model"
 )
 
+// Existing workers only claim jobs with last_error IS NULL. Keep versioned
+// postings out of that queue until all nodes understand their price fields.
+const pricedV1Marker = "pending_priced_v1"
+
 type settlementSnapshot struct {
+	Version int                     `json:",omitempty"`
+	Review  *model.SettlementReview `json:",omitempty"`
 	Log     model.RequestLog
 	Billing model.BillingRecord
 	Payload *model.RequestPayload
+}
+
+func (s settlementSnapshot) needsPricingV1() bool {
+	b, l := s.Billing, s.Log
+	if b.BillingMode != nil || b.ReconciliationResult != nil || b.CacheWriteShortPrice != nil || b.CacheWriteLongPrice != nil ||
+		b.CacheWriteShortTokens != nil || b.CacheWriteLongTokens != nil || b.CacheWriteUnclassifiedTokens != nil ||
+		l.RequestedMode != nil || l.ReportedMode != nil || l.CacheWriteShortTokens != nil || l.CacheWriteLongTokens != nil || l.CacheWriteUnclassifiedTokens != nil {
+		return true
+	}
+	for _, p := range []model.Money{b.InputPrice, b.OutputPrice, b.CachedInputPrice, b.CacheCreationPrice} {
+		if !p.Equal(p.Truncate(8)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Lock the ledger row through commit so a rotation cannot race a handoff or a debit.
@@ -69,6 +90,9 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 	}
 	now := time.Now()
 	snapshot := settlementSnapshot{Log: *entry, Billing: *bill, Payload: payload}
+	if snapshot.needsPricingV1() {
+		snapshot.Version = 1
+	}
 	if snapshot.Log.CreatedAt.IsZero() {
 		snapshot.Log.CreatedAt = now
 	}
@@ -78,6 +102,10 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 		return err
 	}
 	job := model.PendingSettlement{RequestID: entry.RequestID, Snapshot: data}
+	if snapshot.Version == 1 {
+		marker := pricedV1Marker
+		job.LastError = &marker
+	}
 	conflicts, err := enqueueSettlements(ctx, r.db, owner, []model.PendingSettlement{job})
 	if err != nil {
 		return r.backup.store(ctx, &snapshot, err)
@@ -121,6 +149,8 @@ func readSettled(tx *gorm.DB, snapshot *settlementSnapshot) error {
 // These labels come from the upstream response or local node configuration.
 // Historical queued snapshots pass through the same normalization during replay.
 func normalizeSettlementDiagnostics(entry *model.RequestLog) {
+	entry.RequestedMode = diagnosticText(entry.RequestedMode, 64)
+	entry.ReportedMode = diagnosticText(entry.ReportedMode, 64)
 	entry.UpstreamReqID = diagnosticText(entry.UpstreamReqID, 128)
 	entry.FinishReason = diagnosticText(entry.FinishReason, 64)
 	entry.GatewayNode = diagnosticText(entry.GatewayNode, 128)
@@ -182,7 +212,7 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 		if job.LedgerID == nil || *job.LedgerID != owner {
 			return errors.New("pending settlement does not belong to the connected ledger")
 		}
-		if job.LastError != nil {
+		if job.LastError != nil && *job.LastError != pricedV1Marker {
 			return fmt.Errorf("settlement needs manual repair: %s", *job.LastError)
 		}
 		raw = job.Snapshot
@@ -194,6 +224,9 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 			snapshot.Log.UserID == nil || *snapshot.Log.UserID != snapshot.Billing.UserID ||
 			snapshot.Log.Model != snapshot.Billing.Model {
 			return fmt.Errorf("%w: request, user or model mismatch", errInvalidSnapshot)
+		}
+		if snapshot.Review != nil || snapshot.Version > 1 {
+			return fmt.Errorf("%w: snapshot requires a different settlement path", errInvalidSnapshot)
 		}
 		normalizeSettlementDiagnostics(&snapshot.Log)
 		insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "request_id"}}, DoNothing: true}).Create(&snapshot.Log)
@@ -214,7 +247,7 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 	if err != nil {
 		if raw != nil && permanentSettlementError(err) {
 			mark := requestRows(WithRequestLedger(ctx, owner), r.db).Model(&model.PendingSettlement{}).
-				Where("request_id = ? AND ledger_id = ? AND snapshot = ? AND last_error IS NULL", requestID, owner, raw).Update("last_error", err.Error())
+				Where("request_id = ? AND ledger_id = ? AND snapshot = ? AND (last_error IS NULL OR last_error = ?)", requestID, owner, raw, pricedV1Marker).Update("last_error", err.Error())
 			if mark.Error != nil {
 				return nil, errors.Join(err, mark.Error)
 			}
@@ -288,7 +321,7 @@ func (r *logRepo) retrySettlements(ctx context.Context) error {
 	for {
 		var ids []string
 		if err := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
-			Where("ledger_id = (SELECT ledger_id FROM settlement_ledgers WHERE slot = 1) AND request_id > ? AND last_error IS NULL", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
+			Where("ledger_id = (SELECT ledger_id FROM settlement_ledgers WHERE slot = 1) AND request_id > ? AND (last_error IS NULL OR last_error = ?)", cursor, pricedV1Marker).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
 			return err
 		}
 		for _, id := range ids {

@@ -56,19 +56,24 @@ func (c *responsesCodec) Name() string { return ProtocolResponses }
 
 // responsesRequest Responses 请求体中与本网关相关的字段
 type responsesRequest struct {
-	Model             string          `json:"model"`
-	Instructions      json.RawMessage `json:"instructions"`
-	Input             json.RawMessage `json:"input"`
-	MaxOutputTokens   *int            `json:"max_output_tokens"`
-	Temperature       *float64        `json:"temperature"`
-	TopP              *float64        `json:"top_p"`
-	User              string          `json:"user"`
-	PromptCacheKey    string          `json:"prompt_cache_key"`
-	Stream            bool            `json:"stream"`
-	Tools             json.RawMessage `json:"tools"`
-	ToolChoice        json.RawMessage `json:"tool_choice"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls"`
-	Reasoning         *struct {
+	Model                string          `json:"model"`
+	PreviousResponseID   json.RawMessage `json:"previous_response_id"`
+	Background           bool            `json:"background"`
+	BackgroundOptions    json.RawMessage `json:"background_options"`
+	ServiceTier          *string         `json:"service_tier"`
+	PromptCacheRetention *string         `json:"prompt_cache_retention"`
+	Instructions         json.RawMessage `json:"instructions"`
+	Input                json.RawMessage `json:"input"`
+	MaxOutputTokens      *int            `json:"max_output_tokens"`
+	Temperature          *float64        `json:"temperature"`
+	TopP                 *float64        `json:"top_p"`
+	User                 string          `json:"user"`
+	PromptCacheKey       string          `json:"prompt_cache_key"`
+	Stream               bool            `json:"stream"`
+	Tools                json.RawMessage `json:"tools"`
+	ToolChoice           json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls    *bool           `json:"parallel_tool_calls"`
+	Reasoning            *struct {
 		Effort string `json:"effort"`
 	} `json:"reasoning"`
 	Text *struct {
@@ -115,6 +120,16 @@ func (c *responsesCodec) NormalizeRequest(body []byte, _ NormalizeOptions) ([]by
 		return nil, fmt.Errorf("responses: model field is required")
 	}
 
+	if len(req.PreviousResponseID) > 0 && string(req.PreviousResponseID) != "null" {
+		return nil, fmt.Errorf("responses: submit conversation history in input instead of previous_response_id")
+	}
+	if req.Background || nonNull(req.BackgroundOptions) {
+		return nil, fmt.Errorf("responses: background execution is unsupported")
+	}
+	if err := validateResponsesTools(req.Tools, req.ToolChoice); err != nil {
+		return nil, err
+	}
+
 	messages := make([]map[string]any, 0, 4)
 	if sys := responsesText(req.Instructions); sys != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": sys})
@@ -125,6 +140,12 @@ func (c *responsesCodec) NormalizeRequest(body []byte, _ NormalizeOptions) ([]by
 		"model":    req.Model,
 		"messages": messages,
 		"stream":   req.Stream,
+	}
+	if req.ServiceTier != nil {
+		out["service_tier"] = *req.ServiceTier
+	}
+	if req.PromptCacheRetention != nil {
+		out["prompt_cache_retention"] = *req.PromptCacheRetention
 	}
 	if req.MaxOutputTokens != nil {
 		out["max_tokens"] = *req.MaxOutputTokens
@@ -165,6 +186,87 @@ func (c *responsesCodec) NormalizeRequest(body []byte, _ NormalizeOptions) ([]by
 		out["stream_options"] = map[string]any{"include_usage": true}
 	}
 	return jsonx.Marshal(out)
+}
+
+func nonNull(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
+
+// The first release forwards client-executed functions. Check tool_choice as
+// well as declarations, including a list of allowed tools.
+func validateResponsesTools(rawTools, rawChoice json.RawMessage) error {
+	var tools []responsesTool
+	if nonNull(rawTools) {
+		if err := json.Unmarshal(rawTools, &tools); err != nil {
+			return fmt.Errorf("responses: invalid tools: %w", err)
+		}
+	}
+	var stringChoice string
+	if nonNull(rawChoice) && json.Unmarshal(rawChoice, &stringChoice) != nil {
+		var c struct {
+			Type  string          `json:"type"`
+			Tools []responsesTool `json:"tools"`
+		}
+		if err := json.Unmarshal(rawChoice, &c); err != nil {
+			return fmt.Errorf("responses: invalid tool_choice: %w", err)
+		}
+		switch c.Type {
+		case "function", "auto", "required", "none":
+		case "allowed_tools":
+			tools = append(tools, c.Tools...)
+		default:
+			return fmt.Errorf("responses: unsupported tool_choice type %q", c.Type)
+		}
+	} else if stringChoice != "" && stringChoice != "auto" && stringChoice != "none" && stringChoice != "required" {
+		return fmt.Errorf("responses: unsupported tool_choice %q", stringChoice)
+	}
+	for _, t := range tools {
+		if t.Type != "function" || t.Name == "" {
+			return fmt.Errorf("responses: expected a named client function, got %q", t.Type)
+		}
+	}
+	return nil
+}
+
+// Keep function-call IDs, item indexes, cache controls and terminal response
+// fields intact on the native protocol path. Only the public model is changed.
+func (*responsesCodec) EncodeNativeResponse(body []byte, model string, stream bool) ([]byte, error) {
+	if stream {
+		body = extractSSEPayload(body)
+		if len(body) == 0 || string(body) == "[DONE]" {
+			return nil, nil
+		}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("responses: expected response object")
+	}
+	target := fields
+	if stream && nonNull(fields["response"]) {
+		target = nil
+		if err := json.Unmarshal(fields["response"], &target); err != nil {
+			return nil, err
+		}
+	}
+	if _, ok := target["model"]; ok && model != "" {
+		target["model"], _ = json.Marshal(model)
+		if stream && nonNull(fields["response"]) {
+			fields["response"], _ = json.Marshal(target)
+		}
+	}
+	data, err := json.Marshal(fields)
+	if err != nil || !stream {
+		return data, err
+	}
+	var typ string
+	if err = json.Unmarshal(fields["type"], &typ); err != nil {
+		return nil, err
+	}
+	if typ == "" || strings.ContainsAny(typ, "\r\n") {
+		return nil, fmt.Errorf("responses: invalid event type")
+	}
+	return sseEvent(typ, data), nil
 }
 
 // responsesInputMessages 解析 Responses 的 input 字段，按条目类型转换为规范消息
@@ -404,8 +506,10 @@ func responsesToolChoice(raw json.RawMessage) any {
 		return s
 	}
 	var obj struct {
-		Type     string `json:"type"`
-		Name     string `json:"name"`
+		Type     string          `json:"type"`
+		Name     string          `json:"name"`
+		Mode     string          `json:"mode"`
+		Tools    []responsesTool `json:"tools"`
 		Function *struct {
 			Name string `json:"name"`
 		} `json:"function"`
@@ -414,6 +518,12 @@ func responsesToolChoice(raw json.RawMessage) any {
 		return nil
 	}
 	switch obj.Type {
+	case "allowed_tools":
+		names := make([]map[string]any, 0, len(obj.Tools))
+		for _, tool := range obj.Tools {
+			names = append(names, map[string]any{"type": "function", "function": map[string]string{"name": tool.Name}})
+		}
+		return map[string]any{"type": "allowed_tools", "allowed_tools": map[string]any{"mode": obj.Mode, "tools": names}}
 	case "auto", "none", "required":
 		return obj.Type
 	case "function":

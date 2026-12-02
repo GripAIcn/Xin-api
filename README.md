@@ -31,8 +31,9 @@ Xin API 是一个高性能的大语言模型（LLM）网关服务，无缝兼容
 - **👥 统一渠道管理**: 集中管理上游供应商渠道，配置权重、优先级与状态，并支持渠道级「模型管理」（增删改、启用/禁用、从上游拉取模型）
 - **🗂️ 模型管理**: 以逻辑模型名为维度聚合展示各渠道的可用模型，支持跨渠道批量新增、编辑与启用/禁用
 - **🔁 模型名映射**: 按「渠道 × 对外模型名」登记上游真实模型名，转发时自动改写为上游名、响应回写对外名
-- **🧩 多协议适配**: 入站支持 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini 原生协议；出站按渠道供应商适配 OpenAI / DeepSeek / Anthropic / Gemini
-- **💰 计费与结算**: 价格方案支持 USD / CNY 计价，按配置汇率折算为 CNY 结算，并记录余额变动与汇率快照
+- **🧩 多协议适配**　入站支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 Gemini。第三方 Responses 渠道可选 `openai_responses`，原生转发同步、流式与客户端函数调用。
+- **💰 计费与结算**　多个渠道模型可共用一套标准价。网关按总输入选择上下文档，再应用实际服务模式倍率，分别核算普通输入、输出、缓存读取、短时写入和长时写入。只有写入合计时按短时价计费。流水保存本次有效单价、渠道模型倍率、汇率及 CNY 实扣。
+- **🧾 异常关账**　管理员在账单页登记渠道对账凭据并预览分项。用量全部核实后按请求时的快照结算，账期结束后可以仅收可核实部分或以零扣款结案。请求日志和流水按同账库的请求 ID 关联最终关账审计。
 - **🔑 API Key 管理**: 灵活的 API Key 分发和吊销机制
 - **🧪 渠道健康检测**: 手动一键测试渠道状态，支持单渠道/批量测试多模型连通性
 - **📋 全链路日志**: 请求日志、账单日志与审计日志，可选落库请求/响应原文（默认关闭）
@@ -154,6 +155,7 @@ npm run dev
 | `CB_FAILURE_THRESHOLD` | `5` | 熔断连续失败阈值 |
 | `CB_RECOVERY_INTERVAL` | `60s` | 熔断恢复探测间隔 |
 | `CACHE_CHANNEL_EXPIRE` | `300s` | 渠道缓存过期时间 |
+| `ENABLE_TIERED_PRICING_MIGRATION` | `false` | 存量账库先兼容扩列。旧节点全部退出后设为 `true` 并重启一次，启用完整规则和高精度单价。全新账库直接启用。 |
 | `LOG_REQUEST_BODY` | `false` | 是否落库请求原文到 `request_payloads` |
 | `LOG_RESPONSE_BODY` | `false` | 是否落库响应原文（流式响应最多保留 1 MiB） |
 | `PROXY_REQUEST_TIMEOUT` | `120s` | 上游首字节（响应头）超时 / 非流式读取总超时 |
@@ -161,6 +163,7 @@ npm run dev
 | `PROXY_STREAM_KEEPALIVE_INTERVAL` | `15s` | 下游 SSE 空闲保活间隔（`0` 禁用） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `300s` | 流式上游静默上限，超时主动结束流（`0` 禁用） |
 | `USD_CNY_RATE` | `7.2` | USD→CNY 初始结算汇率（仅首次写入 `exchange_rates`） |
+| `BILLING_STATEMENT_PERIODS` | `[]` | 账库与渠道的实际对账区间。期末部分或零扣款需匹配已结束的完整账期。配置示例见 [.env.example](.env.example)。 |
 | `NGINX_HTTP_PORT` | `80` | Nginx HTTP 端口（仅 Compose 使用） |
 | `NGINX_HTTPS_PORT` | `443` | Nginx HTTPS 端口（仅 Compose 使用） |
 | `DEFAULT_RPM` | `60` | 预留，当前未生效 |

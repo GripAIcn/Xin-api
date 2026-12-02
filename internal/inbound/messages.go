@@ -48,6 +48,7 @@ func (c *messagesCodec) NormalizeRequest(body []byte, _ NormalizeOptions) ([]byt
 		System        json.RawMessage   `json:"system"`
 		Messages      []json.RawMessage `json:"messages"`
 		MaxTokens     *int              `json:"max_tokens"`
+		Speed         *string           `json:"speed"`
 		Temperature   *float64          `json:"temperature"`
 		TopP          *float64          `json:"top_p"`
 		StopSequences []string          `json:"stop_sequences"`
@@ -95,6 +96,9 @@ func (c *messagesCodec) NormalizeRequest(body []byte, _ NormalizeOptions) ([]byt
 		out["max_tokens"] = *req.MaxTokens
 	} else {
 		out["max_tokens"] = 4096
+	}
+	if req.Speed != nil {
+		out["speed"] = *req.Speed
 	}
 	if req.Temperature != nil {
 		out["temperature"] = *req.Temperature

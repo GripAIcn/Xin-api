@@ -18,7 +18,7 @@ import (
 
 func TestAdminModelEditRejectsStalePriceFields(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	ch := model.Channel{Name: "test", Provider: "openai", Protocol: model.StringArray{"chat"}}
@@ -55,12 +55,12 @@ func TestAdminModelEditRejectsStalePriceFields(t *testing.T) {
 	edit("", response.Success)
 	edit(fmt.Sprintf(`,"model_price_id":%d,"ratio":2`, plan.ID), response.Success)
 	edit(`,"model_price_id":0,"expected_pricing":{"model_price_id":0,"ratio":1}`, response.Conflict)
-	route, err := repo.ResolveModelRoute(t.Context(), ch.ID, m.Name)
+	route, err := repo.ResolveModelRoute(t.Context(), ch.ID, m.Name, "")
 	if err != nil || route.Price == nil || route.Price.OutputPrice.String() != "5" || route.Price.Ratio != 2 {
 		t.Fatalf("stale form altered plan: %+v %v", route, err)
 	}
 	edit(fmt.Sprintf(`,"model_price_id":0,"expected_pricing":{"model_price_id":%d,"ratio":2}`, plan.ID), response.Success)
-	route, err = repo.ResolveModelRoute(t.Context(), ch.ID, m.Name)
+	route, err = repo.ResolveModelRoute(t.Context(), ch.ID, m.Name, "")
 	if err != nil || route.Price != nil {
 		t.Fatalf("confirmed unbind failed: %+v %v", route, err)
 	}

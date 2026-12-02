@@ -4,6 +4,7 @@ import type {
   ModelPrice,
   ModelPriceWithCount,
   PriceBoundModelEntry,
+  PricePlanState,
   UpdateModelPriceRequest,
   UpdateModelPriceStatusRequest,
 } from '@/types/api'
@@ -34,11 +35,13 @@ export function updatePriceStatus(id: number, data: UpdateModelPriceStatusReques
 }
 
 // 删除价格方案
-export function deletePrice(id: number) {
-  return apiClient.delete(`/v1/prices/${id}`).then(res => handleApiResponse<null>(res))
+export function deletePrice(id: number, expected: PricePlanState) {
+  return apiClient.delete(`/v1/prices/${id}`, { data: { expected } }).then(res => handleApiResponse<null>(res))
 }
 
 // 查询绑定到指定价格方案的「渠道 × 模型」明细
 export function fetchPriceModels(id: number) {
-  return apiClient.get(`/v1/prices/${id}/models`).then(res => handleApiResponse<PriceBoundModelEntry[]>(res))
+  return apiClient
+    .get(`/v1/prices/${id}/models`, { params: { include_inherited: true } })
+    .then(res => handleApiResponse<PriceBoundModelEntry[] | undefined>(res) ?? [])
 }

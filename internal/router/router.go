@@ -21,7 +21,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	metricAggregator *service.ChannelMetricAggregator, backup *postgresql.SettlementBackup) {
 	// 1. 初始化 Handler（注入底层的 DB 仓库和配置）
 	userRepo := postgresql.NewUserRepo(db)
-	logRepo := postgresql.NewLogRepo(db, backup)
+	logRepo := postgresql.NewLogRepoWithBillingPeriods(db, backup, cfg.Billing.StatementPeriods)
 	userHandler := handler.NewUserHandler(userRepo, cfg.JWT, logRepo)
 	logHandler := handler.NewLogHandler(logRepo)
 	dashboardHandler := handler.NewDashboardHandler(postgresql.NewDashboardRepo(db))
@@ -95,6 +95,11 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 			// 供应商渠道：全局上游资源，仅管理员可管理
 			adminChannel := protected.Group("").Use(middleware.RequireAdmin())
 			{
+				adminChannel.GET("/reconciliations", logHandler.Reviews)
+				adminChannel.GET("/reconciliations/:requestID/audit", logHandler.ClosureAudit)
+				adminChannel.POST("/reconciliations/evidence", logHandler.RegisterStatement)
+				adminChannel.POST("/reconciliations/:requestID/preview", logHandler.ReviewDecision(false))
+				adminChannel.POST("/reconciliations/:requestID/close", logHandler.ReviewDecision(true))
 				adminChannel.POST("/channels", channelHandler.CreateChannel)
 				adminChannel.GET("/channels", channelHandler.ListChannels)
 				adminChannel.PUT("/channels/:id", channelHandler.UpdateChannel)
@@ -140,6 +145,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 		// ==========================================
 		adapterGroup := adapter.NewRegistry()
 		adapterGroup.Register(adapter.NewOpenAIAdapter)
+		adapterGroup.Register(adapter.NewResponsesAdapter)
 		adapterGroup.RegisterAlias("deepseek", adapter.NewOpenAIAdapter)
 		adapterGroup.Register(adapter.NewAnthropicAdapter)
 		adapterGroup.Register(adapter.NewGeminiAdapter)

@@ -90,6 +90,7 @@ import type { Channel, ChannelTestResult } from '@/types/api'
 // 供应商与协议的可选值，与后端枚举校验保持一致
 const PROVIDER_OPTIONS: readonly string[] = [
   'openai',
+  'openai_responses',
   'deepseek',
   'anthropic',
   'gemini',
@@ -168,6 +169,8 @@ export default function ChannelsView() {
       max_retries: 0,
     },
   })
+
+  const nativeResponses = form.watch('provider') === 'openai_responses'
 
   useEffect(() => {
     let cancelled = false
@@ -512,7 +515,12 @@ export default function ChannelsView() {
                   <FormItem>
                     <FormLabel>供应商</FormLabel>
                     <Select
-                      onValueChange={field.onChange}
+                      onValueChange={(value) => {
+                        field.onChange(value)
+                        if (value === 'openai_responses') {
+                          form.setValue('protocol', ['responses'], { shouldValidate: true })
+                        }
+                      }}
                       value={field.value}
                     >
                       <FormControl>
@@ -545,6 +553,7 @@ export default function ChannelsView() {
                           <Button
                             type="button"
                             variant="outline"
+                            disabled={nativeResponses}
                             className="w-full justify-between font-normal"
                           >
                             {field.value.length > 0

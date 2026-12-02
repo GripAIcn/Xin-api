@@ -129,6 +129,9 @@ func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteRes
 // responses / gemini / messages 入站都会归一化为 OpenAI Chat 上游请求，
 // 因此声明 chat 的渠道同样支持这些协议
 func SupportsProtocol(ch model.Channel, protocol string) bool {
+	if ch.Provider == "openai_responses" && protocol != "" && protocol != "responses" {
+		return false
+	}
 	if protocol == "" || len(ch.Protocol) == 0 {
 		return true
 	}

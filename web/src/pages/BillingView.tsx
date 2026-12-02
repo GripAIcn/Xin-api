@@ -3,6 +3,8 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 
+import BillingUsageBreakdown from '@/components/BillingUsageBreakdown'
+import BillingReviewDialog from '@/components/BillingReviewDialog'
 import PageHeader from '@/components/PageHeader'
 import { DotBadge } from '@/components/StatusBadge'
 import { Button } from '@/components/ui/button'
@@ -85,7 +87,7 @@ const money = (value: number, currency?: string): string =>
 // 带符号金额：消费为负（-）、充值 / 退款为正（+）
 const formatAmount = (amount: number, currency?: string): string => {
   const sign = amount < 0 ? '-' : '+'
-  const text = `${sign}${Math.abs(amount).toFixed(6)}`
+  const text = `${sign}${Math.abs(amount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8, useGrouping: false })}`
   return currency ? `${text} ${currency}` : text
 }
 
@@ -148,10 +150,10 @@ function BalanceChange({ row }: { row: BillingLogItem }) {
 }
 
 /** 账单详情内容（纯展示，直接用列表行数据渲染） */
-function BillingDetailContent({ row }: { row: BillingLogItem }) {
+function BillingDetailContent({ row, isAdmin }: { row: BillingLogItem; isAdmin: boolean }) {
   const isConsumption = row.source === 'consumption'
   // 单价 / 倍率 / tokens 仅消费行有值，充值 / 退款行显示 -
-  const numValue = (value: number): ReactNode => (isConsumption ? value : '-')
+  const numValue = (value: number | string): ReactNode => (isConsumption ? value : '-')
   const costValue = (value: number): ReactNode =>
     isConsumption ? money(value, row.currency) : '-'
 
@@ -194,16 +196,18 @@ function BillingDetailContent({ row }: { row: BillingLogItem }) {
         </InfoGrid>
       </Section>
 
+      {isConsumption && <BillingUsageBreakdown bill={row} currency={row.currency} auditRequestID={isAdmin ? row.request_id : undefined} />}
+
       <Section title="计价明细">
         <div className="space-y-4">
           <div>
             <p className="mb-2 text-xs font-medium text-muted-foreground">单价</p>
             <InfoGrid>
-              <InfoItem label="输入单价" value={numValue(row.input_price)} />
-              <InfoItem label="输出单价" value={numValue(row.output_price)} />
+              <InfoItem label="输入单价" value={numValue(row.input_price_exact ?? row.input_price)} />
+              <InfoItem label="输出单价" value={numValue(row.output_price_exact ?? row.output_price)} />
               <InfoItem
                 label="缓存命中单价"
-                value={numValue(row.cached_input_price)}
+                value={numValue(row.cached_input_price_exact ?? row.cached_input_price)}
               />
               <InfoItem
                 label="缓存创建单价"
@@ -328,6 +332,7 @@ export default function BillingView() {
         className="mb-5"
         title="账单日志"
         description="查询账户资金流水：消费扣费与充值记录"
+        actions={isAdmin ? <BillingReviewDialog onPosted={() => load({ filters: buildFilters() })} /> : undefined}
       />
 
       {/* 筛选栏 */}
@@ -552,7 +557,7 @@ export default function BillingView() {
             </DialogDescription>
           </DialogHeader>
           {detail ? (
-            <BillingDetailContent row={detail} />
+            <BillingDetailContent row={detail} isAdmin={isAdmin} />
           ) : (
             <p className="py-6 text-center text-sm text-muted-foreground">
               暂无详情

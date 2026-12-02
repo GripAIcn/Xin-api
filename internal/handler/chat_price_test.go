@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 
 	"Xin-api/internal/adapter"
 	"Xin-api/internal/inbound"
@@ -49,7 +50,7 @@ func (r *priceTestChannels) ListRoutableChannelIDs(_ context.Context, _ string) 
 	return ids, nil
 }
 
-func (r *priceTestChannels) ResolveModelRoute(_ context.Context, channelID int64, _ string) (*model.ModelRoute, error) {
+func (r *priceTestChannels) ResolveModelRoute(_ context.Context, channelID int64, _, _ string) (*model.ModelRoute, error) {
 	r.lookups = append(r.lookups, channelID)
 	if r.err != nil {
 		return nil, r.err
@@ -222,6 +223,8 @@ func (a *pausedPriceAdapter) BuildUpstreamRequest(body []byte, name, key string)
 }
 
 type countingRouteRepo struct {
+	afterRead func()
+
 	postgresql.ChannelRepo
 	candidateReads int
 	snapshotReads  int
@@ -232,15 +235,19 @@ func (r *countingRouteRepo) ListRoutableChannelIDs(ctx context.Context, name str
 	return r.ChannelRepo.ListRoutableChannelIDs(ctx, name)
 }
 
-func (r *countingRouteRepo) ResolveModelRoute(ctx context.Context, id int64, name string) (*model.ModelRoute, error) {
+func (r *countingRouteRepo) ResolveModelRoute(ctx context.Context, id int64, name, currency string) (*model.ModelRoute, error) {
 	r.snapshotReads++
-	return r.ChannelRepo.ResolveModelRoute(ctx, id, name)
+	route, err := r.ChannelRepo.ResolveModelRoute(ctx, id, name, currency)
+	if err == nil && r.afterRead != nil {
+		r.afterRead()
+	}
+	return route, err
 }
 
 func TestPostgresChatChargesRoutedModel(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
 	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{},
-		&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.PendingSettlement{}, &model.SettlementLedger{}); err != nil {
+		&model.ExchangeRate{}, &model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.PendingSettlement{}, &model.SettlementLedger{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := postgresql.OpenSettlementBackup(db, nil); err != nil {
@@ -503,13 +510,54 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 			t.Fatalf("historical price changed: %+v", detail.Billing)
 		}
 	})
+
+	t.Run("snapshot missing FX and atomic price and FX changes", func(t *testing.T) {
+		const name = "atomic-fx"
+		plan := model.ModelPrice{Name: name, Currency: model.CurrencyUSD, OutputPrice: model.MoneyFromFloat(0.01)}
+		create(&plan)
+		register(primary.ID, name, name, 1, &plan.ID)
+		fx := model.ExchangeRate{FromCurrency: model.CurrencyUSD, ToCurrency: model.CurrencyCNY, Rate: model.MoneyFromFloat(7)}
+		handler := makeHandler(adapter.NewOpenAIAdapter)
+		repo := &countingRouteRepo{ChannelRepo: channelRepo}
+		handler.channelRepo = repo
+		handler.exchangeRateRepo = postgresql.NewExchangeRateRepo(db)
+		repo.afterRead = func() { create(&fx) }
+		if w := call(handler, name); w.Code != http.StatusServiceUnavailable || len(forwarded) != 0 {
+			t.Fatalf("picked up a rate inserted after the price read: status %d calls %d", w.Code, len(forwarded))
+		}
+		repo.afterRead = func() {
+			err := db.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Model(&plan).Update("output_price", 0.02).Error; err != nil {
+					return err
+				}
+				return tx.Model(&fx).Update("rate", 8).Error
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, want := range []struct{ unit, rate, debit string }{{"0.01", "7", "0.07"}, {"0.02", "8", "0.16"}} {
+			if w := call(handler, name); w.Code != http.StatusOK {
+				t.Fatalf("failed to forward: status %d body %s", w.Code, w.Body.String())
+			}
+			assertForwarded(t, name)
+			var bill model.BillingRecord
+			if err := db.Where("model=?", name).Order("id DESC").Take(&bill).Error; err != nil {
+				t.Fatal(err)
+			}
+			if bill.OutputPrice.String() != want.unit || bill.ExchangeRate == nil || bill.ExchangeRate.String() != want.rate || bill.SettleCost.String() != want.debit {
+				t.Fatalf("mixed snapshots for %s: %+v", name, bill)
+			}
+			repo.afterRead = nil
+		}
+	})
 }
 
 func TestResolveChargeLegacyCurrency(t *testing.T) {
 	h := &ChatHandler{exchangeRateRepo: &priceTestRates{rate: &model.ExchangeRate{Rate: model.MoneyFromFloat(7.25)}}}
 	price := &model.PriceSnapshot{OutputPrice: model.MoneyFromFloat(2), Ratio: 1}
 	for _, userCurrency := range []string{"", model.CurrencyUSD, model.CurrencyCNY} {
-		rate, err := h.settlementRate(context.Background(), price, userCurrency)
+		rate, err := h.settlementRate(context.Background(), &model.ModelRoute{Price: price}, userCurrency)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -525,7 +573,7 @@ func TestResolveChargeLegacyCurrency(t *testing.T) {
 	// 即使没有可用的汇率服务，未绑定及四项单价全零的 USD 方案也应正常转发。
 	h.exchangeRateRepo = nil
 	for _, free := range []*model.PriceSnapshot{nil, {Ratio: 1, Currency: model.CurrencyUSD}} {
-		if rate, err := h.settlementRate(context.Background(), free, model.CurrencyUSD); rate != nil || err != nil {
+		if rate, err := h.settlementRate(context.Background(), &model.ModelRoute{Price: free}, model.CurrencyUSD); rate != nil || err != nil {
 			t.Fatalf("free model: rate=%v err=%v", rate, err)
 		}
 	}

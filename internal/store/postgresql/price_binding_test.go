@@ -40,7 +40,7 @@ func waitPriceOperationBlocked(t *testing.T, ctx context.Context, db, tx *gorm.D
 
 func TestPostgresPriceBindingSerializesWithDeletion(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	channel := model.Channel{Name: "primary", Provider: "openai", Protocol: model.StringArray{"chat"}}
@@ -77,7 +77,7 @@ func TestPostgresPriceBindingSerializesWithDeletion(t *testing.T) {
 		if err := <-done; !errors.Is(err, ErrPriceInUse) {
 			t.Fatalf("delete bound price: got %v", err)
 		}
-		route, err := NewChannelRepo(db).ResolveModelRoute(ctx, channel.ID, m.Name)
+		route, err := NewChannelRepo(db).ResolveModelRoute(ctx, channel.ID, m.Name, "")
 		if err != nil || route.Price == nil || route.Price.OutputPrice.String() != "5" {
 			t.Fatalf("bound route=%+v err=%v", route, err)
 		}
@@ -135,7 +135,7 @@ func TestPostgresPriceBindingSerializesWithDeletion(t *testing.T) {
 
 func TestPostgresPriceBindingAvailability(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -186,7 +186,7 @@ func TestPostgresPriceBindingAvailability(t *testing.T) {
 			t.Fatalf("%s listed %+v, err=%v", state, found, err)
 		}
 		for _, ch := range channels {
-			if route, err := repo.ResolveModelRoute(ctx, ch.ID, bound.Name); !errors.Is(err, ErrPriceUnavailable) || route != nil {
+			if route, err := repo.ResolveModelRoute(ctx, ch.ID, bound.Name, ""); !errors.Is(err, ErrPriceUnavailable) || route != nil {
 				t.Fatalf("%s returned route %+v, err=%v", state, route, err)
 			}
 		}
@@ -198,10 +198,10 @@ func TestPostgresPriceBindingAvailability(t *testing.T) {
 	if err := repo.UpdateModelWithBinding(ctx, &unbound, &alt.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.ResolveModelRoute(ctx, channels[0].ID, bound.Name); !errors.Is(err, ErrPriceUnavailable) {
+	if _, err := repo.ResolveModelRoute(ctx, channels[0].ID, bound.Name, ""); !errors.Is(err, ErrPriceUnavailable) {
 		t.Fatalf("dangling direct binding borrowed another price: %v", err)
 	}
-	route, err := repo.ResolveModelRoute(ctx, channels[1].ID, bound.Name)
+	route, err := repo.ResolveModelRoute(ctx, channels[1].ID, bound.Name, "")
 	if err != nil || route.Price == nil || route.Price.OutputPrice.String() != "3" {
 		t.Fatalf("working fallback route=%+v err=%v", route, err)
 	}
@@ -213,7 +213,7 @@ func TestPostgresPriceBindingAvailability(t *testing.T) {
 
 func TestPostgresPriceBindingIgnoresDeletedOwners(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -262,7 +262,7 @@ func TestPostgresPriceBindingIgnoresDeletedOwners(t *testing.T) {
 	if err := repo.UpdateModelWithBinding(ctx, &models[3], &plans[1].ID); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale model edit: %v", err)
 	}
-	route, err := repo.ResolveModelRoute(ctx, channels[0].ID, models[0].Name)
+	route, err := repo.ResolveModelRoute(ctx, channels[0].ID, models[0].Name, "")
 	if err != nil || route.Price == nil || route.Price.OutputPrice.String() != "7" {
 		t.Fatalf("inherited route=%+v err=%v", route, err)
 	}
@@ -290,7 +290,7 @@ func TestPostgresPriceBindingIgnoresDeletedOwners(t *testing.T) {
 
 func TestPostgresPriceBindingSerializesWithChannelDeletion(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	plan := model.ModelPrice{Name: "paid"}

@@ -133,8 +133,10 @@ docker compose down        # 停止并删除容器，保留数据卷
 | `PROXY_MAX_BODY_MB` | `10` | 请求体大小上限（Nginx 侧为 50 MB） |
 | `PROXY_STREAM_KEEPALIVE_INTERVAL` | `15s` | 下游 SSE 空闲保活间隔（`0` 禁用） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `300s` | 流式上游静默上限，超时主动结束流（`0` 禁用） |
+| `ENABLE_TIERED_PRICING_MIGRATION` | `false` | 存量账库所有旧节点退出后设为 `true` 并重启一次，开放多行价格方案。全新账库直接启用。 |
 | `LOG_REQUEST_BODY` / `LOG_RESPONSE_BODY` | `false` | 是否落库请求/响应原文 |
 | `USD_CNY_RATE` | `7.2` | 美元计价模型的结算汇率 |
+| `BILLING_STATEMENT_PERIODS` | `[]` | 各账库与渠道的实际对账区间。期末部分或零扣款需匹配已结束的完整账期。格式见[环境变量示例](../.env.example)。 |
 
 > 修改 `.env` 中端口、密码等值后，执行 `docker compose up -d` 让容器重建生效。
 > 单独修改 `PROXY_PORT` 时无需改 Nginx 配置，模板会自动渲染新的 upstream 端口。
@@ -174,7 +176,17 @@ docker volume inspect xin-api_postgres_data
 2. 在目标账库执行 `SELECT ledger_id FROM settlement_ledgers WHERE slot = 1`。使用目标实例的配置运行 `docker compose exec app ./xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID`，将两个参数替换为上步核对的值。命令核验目标 UUID 后原子转移这一条记录，后台按请求 ID 幂等补记。
 3. 在目标账库的 `billing_records` 中按请求 ID 核对入账。
 
-对无法解析或违反账务约束的快照，恢复任务会保留原文和错误原因并暂停重试。使用 `SELECT request_id, last_error FROM pending_settlements WHERE last_error IS NOT NULL` 查看待人工处理的记录。核对原始用量和单价后，在同一事务修正对应快照并清空其 `last_error`，后台会继续补记。
+新版已定价待办使用 `pending_priced_v1` 标记，由支持分档计费的恢复任务按快照自动入账。需核实用量的待办使用 `awaiting_reconciliation` 标记，由管理员在「账单日志 → 异常对账」登记凭据、预览并确认关账。请保留这两类标记。Redis 按账库分别使用 `xin:billing:pending_settlements:<UUID>:priced:v1` 和 `xin:billing:pending_settlements:<UUID>:review:v1`，混部期间由新版网关接收与恢复。
+
+用以下查询列出本账库中因无效数据暂停的待办。核对并修正快照后，同一事务中将新版已定价快照的 `last_error` 恢复为 `pending_priced_v1`、异常待核对快照恢复为 `awaiting_reconciliation`、旧格式已定价快照恢复为 SQL `NULL`。
+
+```sql
+SELECT request_id, last_error
+FROM pending_settlements
+WHERE ledger_id = (SELECT ledger_id FROM settlement_ledgers WHERE slot = 1)
+  AND last_error IS NOT NULL
+  AND last_error NOT IN ('pending_priced_v1', 'awaiting_reconciliation');
+```
 
 ```bash
 # 查看状态（含健康检查结果）

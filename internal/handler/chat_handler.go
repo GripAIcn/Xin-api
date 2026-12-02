@@ -13,7 +13,6 @@ import (
 	"github.com/bytedance/gopkg/util/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
-	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 
 	"Xin-api/internal/adapter"
@@ -108,7 +107,7 @@ func routeWeight(route *routing.RouteResult) int {
 // shouldRetry 判断一次转发失败是否值得跨渠道重试
 // 4xx（除 429）通常是请求本身问题，换渠道也无意义；网络/5xx 可重试
 func shouldRetry(res *service.ForwardResult, err error) bool {
-	if err == nil {
+	if err == nil || res != nil && (res.ConsumptionPossible || res.HasInputTokens || res.HasOutputTokens || res.UsageIssue != "") {
 		return false
 	}
 	var ue *service.UpstreamError
@@ -239,25 +238,26 @@ func (h *ChatHandler) writeErrorLog(
 		statusCode = i32Ptr(localErrorStatus(errType))
 	}
 	log := &model.RequestLog{
-		RequestID:    requestID,
-		UserID:       i64Ptr(userID),
-		APIKeyID:     i64Ptr(apiKeyID),
-		Model:        modelName,
-		Protocol:     strPtr(protocol),
-		LogType:      logType,
-		Status:       model.LogStatusError,
-		StatusCode:   statusCode,
-		IsStream:     isStream,
-		UsageSource:  model.UsageSourceUpstream,
-		ErrorStage:   strPtr(stage),
-		ErrorType:    strPtr(errType),
-		ErrorCode:    strPtr(errType),
-		ErrorMessage: strPtr(errMsg),
-		ChannelID:    channelID,
-		Provider:     provider,
-		GatewayNode:  h.gatewayNodePtr(),
-		StartedAt:    &startedAt,
-		CompletedAt:  &now,
+		RequestedMode: service.LogRequestedMode(protocol, requestBody),
+		RequestID:     requestID,
+		UserID:        i64Ptr(userID),
+		APIKeyID:      i64Ptr(apiKeyID),
+		Model:         modelName,
+		Protocol:      strPtr(protocol),
+		LogType:       logType,
+		Status:        model.LogStatusError,
+		StatusCode:    statusCode,
+		IsStream:      isStream,
+		UsageSource:   model.UsageSourceUpstream,
+		ErrorStage:    strPtr(stage),
+		ErrorType:     strPtr(errType),
+		ErrorCode:     strPtr(errType),
+		ErrorMessage:  strPtr(errMsg),
+		ChannelID:     channelID,
+		Provider:      provider,
+		GatewayNode:   h.gatewayNodePtr(),
+		StartedAt:     &startedAt,
+		CompletedAt:   &now,
 	}
 	// client_ip 为 inet 类型，空串会报错，故非空才写入
 	if clientIP != "" {
@@ -379,6 +379,10 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	if err != nil {
 		h.writeErrorLog(ctx, requestID, "", codec.Name(), userID, apiKeyID, clientIP, opts.Stream, startedAt,
 			model.LogTypeError, model.ErrorStageLocal, "invalid_request", err.Error(), nil, nil, nil, rawBody)
+		if protocol == inbound.ProtocolResponses {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return
+		}
 		h.abortLocalError(c, codec, response.InvalidParams)
 		return
 	}
@@ -494,6 +498,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	retryChannels := make([]int64, 0, 2)
 	var (
 		priceErr      error
+		modeErr       error
 		route         *routing.RouteResult
 		selected      *model.Channel
 		adpt          adapter.ProviderAdapter
@@ -522,7 +527,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 
 		// 候选渠道可能来自旧缓存。对本次转发使用的上游、凭证、单价和倍率取同一份配置。
 		var snapshot *model.ModelRoute
-		snapshot, priceErr = h.channelRepo.ResolveModelRoute(ctx, selected.ID, modelName)
+		snapshot, priceErr = h.channelRepo.ResolveModelRoute(ctx, selected.ID, modelName, user.Currency)
 		unavailable := errors.Is(priceErr, postgresql.ErrPriceUnavailable) || errors.Is(priceErr, gorm.ErrRecordNotFound)
 		if priceErr == nil {
 			selected = &snapshot.Channel
@@ -542,7 +547,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		}
 		if priceErr == nil {
 			price, upstreamModel = snapshot.Price, snapshot.UpstreamModel
-			exchangeRate, priceErr = h.settlementRate(ctx, price, user.Currency)
+			exchangeRate, priceErr = h.settlementRate(ctx, snapshot, user.Currency)
 		}
 		if priceErr != nil {
 			if ctx.Err() != nil || attempt >= maxAttempts {
@@ -580,6 +585,17 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			return
 		}
 
+		requestProvider, requestedMode, forwardModeErr := service.ForwardedBillingMode(protocol, rawBody, adpt.Name(), upReq.Body)
+		upReq.MeteringOptions = service.RouteMetering(snapshot, adpt.Name(), requestProvider, requestedMode)
+		modeErr = forwardModeErr
+		if modeErr == nil {
+			modeErr = price.CheckRequestedMode(requestProvider, requestedMode)
+		}
+		if modeErr != nil {
+			retryChannels = append(retryChannels, selected.ID)
+			continue
+		}
+
 		// 8. 转发并按需把响应转换回 OpenAI 格式，再由 codec 编码为入站协议格式（model 回写为对外名）
 		logger.Info(ctx, "routing to channel %s (id=%d) via %s adapter",
 			selected.Name, selected.ID, adpt.Name())
@@ -604,6 +620,12 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		retryChannels = append(retryChannels, selected.ID)
 	}
 
+	if modeErr != nil && priceErr == nil {
+		h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
+			model.LogTypeError, model.ErrorStageLocal, "invalid_request", modeErr.Error(), nil, nil, nil, rawBody)
+		h.abortLocalError(c, codec, response.InvalidParams)
+		return
+	}
 	if priceErr != nil {
 		h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
 			model.LogTypeError, model.ErrorStageLocal, "price_unavailable", priceErr.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
@@ -623,7 +645,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 
 	if proxyErr != nil {
 		logger.Error(ctx, "service to channel %s failed: %v", selected.Name, proxyErr)
-		if res != nil && res.StreamErr != nil && (res.HasUsage || res.OutputTokens > 0) {
+		if res != nil && (res.ConsumptionPossible || res.HasInputTokens || res.HasOutputTokens || res.UsageIssue != "" || res.HasUsage || res.OutputTokens > 0) {
 			h.settleUsage(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID,
 				clientIP, startedAt, rawBody, selected, route, retryChannels, user, price, exchangeRate, res)
 		} else {
@@ -676,6 +698,7 @@ func (h *ChatHandler) writeForwardErrorLog(
 ) {
 	now := time.Now()
 	log := &model.RequestLog{
+		RequestedMode: service.LogRequestedMode(protocol, requestBody),
 		RequestID:     requestID,
 		UserID:        i64Ptr(userID),
 		APIKeyID:      i64Ptr(apiKeyID),
@@ -709,6 +732,7 @@ func (h *ChatHandler) writeForwardErrorLog(
 	}
 	// res 可能为 nil（构造失败等）；非空时补齐延迟与流式信息
 	if res != nil {
+		log.ReportedMode = res.ReportedMode
 		log.IsStream = res.IsStream
 		log.IsCancelled = res.IsCancelled
 		if res.StreamErr != nil {
@@ -776,11 +800,17 @@ func chargeCurrency(price *model.PriceSnapshot, userCurrency string) string {
 }
 
 // settlementRate 在转发前固定本次扣款汇率；所有单价为零时，无需换汇。
-func (h *ChatHandler) settlementRate(ctx context.Context, price *model.PriceSnapshot, userCurrency string) (*model.Money, error) {
+func (h *ChatHandler) settlementRate(ctx context.Context, route *model.ModelRoute, userCurrency string) (*model.Money, error) {
+	price := route.Price
 	currency := chargeCurrency(price, userCurrency)
-	if price == nil || strings.EqualFold(currency, model.CurrencyCNY) ||
-		(price.InputPrice.IsZero() && price.OutputPrice.IsZero() && price.CachedInputPrice.IsZero() && price.CacheCreationPrice.IsZero()) {
+	if strings.EqualFold(currency, model.CurrencyCNY) || !price.HasPaidRates() {
 		return nil, nil
+	}
+	if route.ExchangeRateChecked {
+		if route.ExchangeRate == nil || !route.ExchangeRate.IsPositive() {
+			return nil, fmt.Errorf("missing %s to CNY settlement rate", currency)
+		}
+		return route.ExchangeRate, nil
 	}
 	if h.exchangeRateRepo == nil {
 		return nil, errors.New("settlement rate repository is unavailable")
@@ -813,94 +843,84 @@ func (h *ChatHandler) settleUsage(
 ) {
 	completedAt := time.Now()
 
-	// tokens 快照
-	input := res.InputTokens
-	output := res.OutputTokens
-	cached := res.CachedInputTokens
-	cacheCreation := res.CacheCreationTokens
-	reasoning := res.ReasoningTokens
-
-	// 用量来源：上游未返回 usage 时按 body 粗略估算输入
+	// The legacy single-rate path keeps its existing input estimate. Tier/mode pricing
+	// and native Responses require evidence from the upstream for this request.
+	input, output, cached := res.InputTokens, res.OutputTokens, res.CachedInputTokens
 	usageSource := model.UsageSourceUpstream
-	if !res.HasUsage && res.StreamErr == nil {
+	modeProvider := res.ModeProvider
+	if modeProvider == "" {
+		modeProvider = selected.Provider
+	}
+	reason := res.UsageIssue
+	requiresUsage := price.HasTieredPricing() || selected.Provider == "openai_responses"
+	if requiresUsage && (!res.HasInputTokens || !res.HasOutputTokens) && reason == "" {
+		reason = "missing final input or output usage"
+	}
+	if res.ConsumptionPossible && res.StreamErr != nil && !res.HasInputTokens && !res.HasOutputTokens && reason == "" {
+		reason = "upstream response interrupted before usage was confirmed"
+	}
+	if !requiresUsage && !res.HasInputTokens && !res.HasUsage && res.StreamErr == nil && reason == "" {
 		usageSource = model.UsageSourceEstimated
 		input = int64(len(body) / 4)
 	}
-
 	currency := chargeCurrency(price, user.Currency)
-
-	var (
-		inputPrice, outputPrice, cachedInputPrice, cacheCreationPrice        model.Money
-		inputCost, outputCost, cachedInputCost, cacheCreationCost, totalCost model.Money
-		ratio                                                                decimal.Decimal
-	)
-
-	if price == nil {
-		// 未命中价格：按零成本记账，但仍落一条计费流水
-		ratio = decimal.NewFromInt(1)
-	} else {
-		inputPrice = price.InputPrice
-		outputPrice = price.OutputPrice
-		cachedInputPrice = price.CachedInputPrice
-		cacheCreationPrice = price.CacheCreationPrice
-		ratio = decimal.NewFromFloat(price.Ratio)
-
-		// 普通输入 = 总输入 - 缓存命中 - 缓存创建（防负）
-		normalInput := input - cached - cacheCreation
-		if normalInput < 0 {
-			normalInput = 0
-		}
-		// 价格方案单价单位为「币种 / 1M tokens」，按实际 tokens 折算
-		priceUnit := decimal.NewFromInt(1_000_000)
-		cachedInputCost = model.Money{Decimal: decimal.NewFromInt(cached).
-			Mul(cachedInputPrice.Decimal).Div(priceUnit)}
-		cacheCreationCost = model.Money{Decimal: decimal.NewFromInt(cacheCreation).
-			Mul(cacheCreationPrice.Decimal).Div(priceUnit)}
-		// 输入总成本 = 普通输入成本 + 缓存命中成本 + 缓存创建成本
-		inputCost = model.Money{Decimal: decimal.NewFromInt(normalInput).
-			Mul(inputPrice.Decimal).
-			Add(decimal.NewFromInt(cached).Mul(cachedInputPrice.Decimal)).
-			Add(decimal.NewFromInt(cacheCreation).Mul(cacheCreationPrice.Decimal)).
-			Div(priceUnit)}
-		outputCost = model.Money{Decimal: decimal.NewFromInt(output).
-			Mul(outputPrice.Decimal).Div(priceUnit)}
-		totalCost = model.Money{Decimal: inputCost.Decimal.Add(outputCost.Decimal).Mul(ratio)}
+	ratio := 1.0
+	if price != nil {
+		ratio = price.Ratio
 	}
-
-	// 结算币种固定为 CNY：CNY 定价直接结算，其他币种（USD）按配置汇率折算后扣减余额
-	settleCost := model.NewMoney(totalCost.Round(8))
-	if exchangeRate != nil {
-		settleCost = model.NewMoney(totalCost.Mul(exchangeRate.Decimal).Round(8))
+	bill := model.BillingRecord{
+		RequestID: requestID, UserID: userID, APIKeyID: i64Ptr(apiKeyID), Model: modelName,
+		ChannelID: i64Ptr(selected.ID), Currency: currency, Ratio: ratio, SettleCurrency: model.CurrencyCNY,
+		ExchangeRate: exchangeRate, Status: model.BillingStatusSettled,
+	}
+	unknown := res.CacheWriteUnclassifiedTokens
+	if unknown == nil && res.CacheCreationTokens > 0 && res.CacheWriteShortTokens == nil && res.CacheWriteLongTokens == nil {
+		unknown = i64Ptr(res.CacheCreationTokens)
+	}
+	if reason == "" {
+		priced, err := model.PriceUsage(bill, price, modeProvider, res.ReportedMode, model.UsageCounts{
+			Input: &input, Output: &output, Cached: &cached, Short: res.CacheWriteShortTokens, Long: res.CacheWriteLongTokens, Unclassified: unknown,
+		})
+		if err != nil {
+			reason = err.Error()
+		} else {
+			bill = priced
+		}
 	}
 
 	log := &model.RequestLog{
-		RequestID:           requestID,
-		UserID:              i64Ptr(userID),
-		APIKeyID:            i64Ptr(apiKeyID),
-		Model:               modelName,
-		ChannelID:           i64Ptr(selected.ID),
-		Provider:            strPtr(selected.Provider),
-		Protocol:            strPtr(protocol),
-		LogType:             model.LogTypeConsumption,
-		Status:              model.LogStatusSuccess,
-		StatusCode:          i32Ptr(res.StatusCode),
-		IsStream:            res.IsStream,
-		IsCancelled:         res.IsCancelled,
-		UsageSource:         usageSource,
-		RetryCount:          len(retryChannels),
-		RetryChannels:       model.Int64Array(retryChannels),
-		RouteStrategy:       strPtr(routeStrategy(route)),
-		RouteWeight:         i32Ptr(routeWeight(route)),
-		InputTokens:         input,
-		OutputTokens:        output,
-		CachedInputTokens:   cached,
-		CacheCreationTokens: cacheCreation,
-		ReasoningTokens:     reasoning,
-		TotalCost:           totalCost,
-		Currency:            currency,
-		GatewayNode:         h.gatewayNodePtr(),
-		StartedAt:           &startedAt,
-		CompletedAt:         &completedAt,
+		RequestID:                    requestID,
+		UserID:                       i64Ptr(userID),
+		APIKeyID:                     i64Ptr(apiKeyID),
+		Model:                        modelName,
+		ChannelID:                    i64Ptr(selected.ID),
+		Provider:                     strPtr(selected.Provider),
+		Protocol:                     strPtr(protocol),
+		LogType:                      model.LogTypeConsumption,
+		Status:                       model.LogStatusSuccess,
+		StatusCode:                   i32Ptr(res.StatusCode),
+		IsStream:                     res.IsStream,
+		IsCancelled:                  res.IsCancelled,
+		UsageSource:                  usageSource,
+		RetryCount:                   len(retryChannels),
+		RetryChannels:                model.Int64Array(retryChannels),
+		RouteStrategy:                strPtr(routeStrategy(route)),
+		RouteWeight:                  i32Ptr(routeWeight(route)),
+		InputTokens:                  input,
+		OutputTokens:                 output,
+		CachedInputTokens:            cached,
+		CacheCreationTokens:          res.CacheCreationTokens,
+		CacheWriteShortTokens:        res.CacheWriteShortTokens,
+		CacheWriteLongTokens:         res.CacheWriteLongTokens,
+		CacheWriteUnclassifiedTokens: unknown,
+		RequestedMode:                res.RequestedMode,
+		ReportedMode:                 res.ReportedMode,
+		ReasoningTokens:              res.ReasoningTokens,
+		TotalCost:                    bill.TotalCost,
+		Currency:                     currency,
+		GatewayNode:                  h.gatewayNodePtr(),
+		StartedAt:                    &startedAt,
+		CompletedAt:                  &completedAt,
 	}
 	if upstreamModel != "" {
 		log.UpstreamModel = &upstreamModel
@@ -933,37 +953,32 @@ func (h *ChatHandler) settleUsage(
 		log.ClientIP = &clientIP
 	}
 
-	billing := &model.BillingRecord{
-		RequestID:           requestID,
-		UserID:              userID,
-		APIKeyID:            i64Ptr(apiKeyID),
-		Model:               modelName,
-		ChannelID:           i64Ptr(selected.ID),
-		InputTokens:         input,
-		OutputTokens:        output,
-		CachedInputTokens:   cached,
-		CacheCreationTokens: cacheCreation,
-		Currency:            currency,
-		InputPrice:          inputPrice,
-		OutputPrice:         outputPrice,
-		CachedInputPrice:    cachedInputPrice,
-		CacheCreationPrice:  cacheCreationPrice,
-		Ratio:               ratio.InexactFloat64(),
-		InputCost:           inputCost,
-		OutputCost:          outputCost,
-		CachedInputCost:     cachedInputCost,
-		CacheCreationCost:   cacheCreationCost,
-		TotalCost:           totalCost,
-		SettleCurrency:      model.CurrencyCNY,
-		SettleCost:          settleCost,
-		ExchangeRate:        exchangeRate,
-		Status:              model.BillingStatusSettled,
-	}
-
 	// 不继承客户端断连或超时，给用量交接单独的写入期限。
 	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelWrite()
-	if err := h.logRepo.CreateWithBilling(writeCtx, log, billing, h.requestPayload(log, body, res.ResponseBody)); err != nil {
+	payload := h.requestPayload(log, body, res.ResponseBody)
+	if reason != "" {
+		pricing, err := json.Marshal(price)
+		if err != nil {
+			logger.Error(ctx, "encode settlement %s: %v", requestID, err)
+			return
+		}
+		usage, err := json.Marshal(res.UsageEvidence)
+		if err != nil {
+			logger.Error(ctx, "encode metering %s: %v", requestID, err)
+			return
+		}
+		review := &model.SettlementReview{Provider: modeProvider, Reason: reason, Pricing: pricing, Usage: usage, KnownUsage: res.ReviewableUsage()}
+		if rawMode, confirmed := res.ReviewableMode(); confirmed {
+			review.KnownMode = price.ReviewMode(modeProvider, rawMode)
+		}
+		err = h.logRepo.QueueReview(writeCtx, log, &bill, payload, review)
+		if err != nil {
+			logger.Error(ctx, "queue review %s: %v", requestID, err)
+		}
+		return
+	}
+	if err := h.logRepo.CreateWithBilling(writeCtx, log, &bill, payload); err != nil {
 		logger.Error(ctx, "write settlement %s: %v", requestID, err)
 	}
 }

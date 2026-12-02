@@ -9,6 +9,7 @@ type ModelPriceWithCount struct {
 
 // PriceBoundModelEntry 绑定到某价格方案的「渠道 × 模型」明细
 type PriceBoundModelEntry struct {
+	PriceSource     string  `gorm:"column:price_source" json:"price_source"`
 	BindingID       int64   `gorm:"column:binding_id" json:"binding_id"`
 	ModelID         int64   `gorm:"column:model_id" json:"model_id"`
 	ChannelID       int64   `gorm:"column:channel_id" json:"channel_id"`

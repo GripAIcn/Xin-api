@@ -35,7 +35,7 @@ func TestForwardAnthropicStreamFinalUsage(t *testing.T) {
 	ctx, w := newTestContext()
 	proxy := NewStreamProxy(time.Second, 0, time.Second)
 	codec := inbound.NewRegistry().New(inbound.ProtocolMessages)
-	result, err := proxy.forwardStream(ctx, resp, adapter.NewAnthropicAdapter(), "test", codec, true)
+	result, err := proxy.forwardStream(ctx, resp, adapter.NewAnthropicAdapter(), "test", codec, true, adapter.MeteringOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestForwardGeminiStreamTerminalEvents(t *testing.T) {
 			resp := streamResponse(`{"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}`)
 			ctx, w := newTestContext()
 			proxy := NewStreamProxy(time.Second, 0, time.Second)
-			result, err := proxy.forwardStream(ctx, resp, adapter.NewGeminiAdapter(), "test", inbound.NewRegistry().New(tc.protocol), false)
+			result, err := proxy.forwardStream(ctx, resp, adapter.NewGeminiAdapter(), "test", inbound.NewRegistry().New(tc.protocol), false, adapter.MeteringOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +99,7 @@ func TestForwardStreamClientDisconnectPreservesUsage(t *testing.T) {
 	ctx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/", nil)
 	resp := streamResponse(`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8}}`)
 	proxy := NewStreamProxy(time.Second, 0, time.Second)
-	res, err := proxy.forwardStream(ctx, resp, fakeAdapter{}, "test", pingEncoder, false)
+	res, err := proxy.forwardStream(ctx, resp, fakeAdapter{}, "test", pingEncoder, false, adapter.MeteringOptions{})
 	if err != nil || !res.IsCancelled || res.CancelledBy != "client" || res.OutputTokens != 8 {
 		t.Fatalf("result=%+v err=%v", res, err)
 	}
@@ -110,7 +110,7 @@ func TestForwardStreamUpstreamDisconnectPreservesUsage(t *testing.T) {
 	first.Body = io.NopCloser(io.MultiReader(first.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
 	ctx, _ := newTestContext()
 	proxy := NewStreamProxy(time.Second, 0, time.Second)
-	res, err := proxy.forwardStream(ctx, first, fakeAdapter{}, "test", pingEncoder, false)
+	res, err := proxy.forwardStream(ctx, first, fakeAdapter{}, "test", pingEncoder, false, adapter.MeteringOptions{})
 	if !errors.Is(err, io.ErrUnexpectedEOF) || !res.IsCancelled || res.CancelledBy != "upstream" || !errors.Is(res.StreamErr, io.ErrUnexpectedEOF) || res.OutputTokens != 8 {
 		t.Fatalf("result=%+v err=%v", res, err)
 	}
@@ -129,7 +129,7 @@ func TestStreamFailureEncodedInClientProtocol(t *testing.T) {
 			ctx, w := newTestContext()
 			p := NewStreamProxy(time.Second, 0, time.Second)
 			stream := streamResponse(tc.failure)
-			res, err := p.forwardStream(ctx, stream, tc.newAdapter(), "m", inbound.NewRegistry().New(tc.protocol), true)
+			res, err := p.forwardStream(ctx, stream, tc.newAdapter(), "m", inbound.NewRegistry().New(tc.protocol), true, adapter.MeteringOptions{})
 			body := w.Body.String()
 			if err == nil || !res.IsCancelled || res.CancelledBy != "upstream" || !isChannelFailure(err) ||
 				!strings.Contains(body, tc.marker) || strings.Count(body, "provider unavailable") != 1 || string(res.ResponseBody) != body {
@@ -205,7 +205,7 @@ func TestShutdownPreservesReadAheadUsageWithBlockedClient(t *testing.T) {
 				ctx, _ := gin.CreateTestContext(writer)
 				ctx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/", nil)
 
-				res, err := NewStreamProxy(time.Second, 0, 0).forwardStream(ctx, stream, tc.adapter(), "test", pingEncoder, false)
+				res, err := NewStreamProxy(time.Second, 0, 0).forwardStream(ctx, stream, tc.adapter(), "test", pingEncoder, false, adapter.MeteringOptions{})
 				if err != nil || !res.IsCancelled || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != tc.output || res.ReasoningTokens != tc.reasoning || writer.writes != 1 {
 					t.Fatalf("usage after shutdown = %+v, writes=%d, err=%v", res, writer.writes, err)
 				}
@@ -232,7 +232,7 @@ func TestGeminiUsageBeforeWithAndAfterStop(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, w := newTestContext()
-			res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, streamResponse(tc.events...), adapter.NewGeminiAdapter(), "test", nil, false)
+			res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, streamResponse(tc.events...), adapter.NewGeminiAdapter(), "test", nil, false, adapter.MeteringOptions{})
 			if err != nil || res.InputTokens != 12 || res.OutputTokens != 93 || res.ReasoningTokens != 90 || !res.HasUsage {
 				t.Fatalf("Gemini final result=%+v, err=%v", res, err)
 			}
@@ -250,7 +250,7 @@ func TestGeminiFinalUsageCanClearProvisionalDetails(t *testing.T) {
 		`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4,"candidatesTokenCount":3,"thoughtsTokenCount":90}}`,
 		`{"usageMetadata":{"cachedContentTokenCount":0,"candidatesTokenCount":5,"thoughtsTokenCount":0}}`,
 	)
-	res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, events, adapter.NewGeminiAdapter(), "test", nil, false)
+	res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, events, adapter.NewGeminiAdapter(), "test", nil, false, adapter.MeteringOptions{})
 	if err != nil || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != 5 || res.CachedInputTokens != 0 || res.ReasoningTokens != 0 {
 		t.Fatalf("Gemini corrected result=%+v, err=%v", res, err)
 	}
@@ -269,7 +269,7 @@ func TestGeminiStopWithNoTrailerOrEOFCompletesWithinDeadline(t *testing.T) {
 	deadline, cancel := context.WithTimeout(ctx.Request.Context(), 2*time.Second)
 	defer cancel()
 	ctx.Request = ctx.Request.WithContext(deadline)
-	res, err := NewStreamProxy(timeout, 0, 0).forwardStream(ctx, &http.Response{Body: reader}, adapter.NewGeminiAdapter(), "test", nil, false)
+	res, err := NewStreamProxy(timeout, 0, 0).forwardStream(ctx, &http.Response{Body: reader}, adapter.NewGeminiAdapter(), "test", nil, false, adapter.MeteringOptions{})
 	if err != nil || res.IsCancelled || res.FinishReason != "stop" || strings.Count(w.Body.String(), "[DONE]") != 1 {
 		t.Fatalf("Gemini STOP did not complete: result=%+v body=%s err=%v", res, w.Body, err)
 	}

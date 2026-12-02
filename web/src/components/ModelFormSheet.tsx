@@ -11,6 +11,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -441,6 +442,9 @@ export default function ModelFormSheet({
                       {...field}
                     />
                   </FormControl>
+                  <FormDescription>
+                    核实该渠道模型的 GPT 30 分钟、12 小时写入价目和回包后，可添加 <code>cache_write_30m_12h</code> 启用分时计费。
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}

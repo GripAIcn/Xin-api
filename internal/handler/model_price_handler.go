@@ -64,6 +64,7 @@ func (h *ModelPriceHandler) CreatePrice(c *gin.Context) {
 	}
 
 	p := &model.ModelPrice{
+		Rules:              req.Rules,
 		Name:               req.Name,
 		InputPrice:         req.InputPrice,
 		OutputPrice:        req.OutputPrice,
@@ -74,8 +75,7 @@ func (h *ModelPriceHandler) CreatePrice(c *gin.Context) {
 	}
 
 	if err := h.priceRepo.Create(ctx, p); err != nil {
-		logger.Error(ctx, "create model price failed: %v", err)
-		response.AdminFail(c, response.InternalError)
+		h.priceWriteError(c, err)
 		return
 	}
 
@@ -163,6 +163,7 @@ func (h *ModelPriceHandler) UpdatePrice(c *gin.Context) {
 		}
 	}
 
+	p.Rules, p.Expected = req.Rules, req.Expected
 	p.Name = req.Name
 	p.InputPrice = req.InputPrice
 	p.OutputPrice = req.OutputPrice
@@ -174,12 +175,7 @@ func (h *ModelPriceHandler) UpdatePrice(c *gin.Context) {
 	}
 
 	if err := h.priceRepo.Update(ctx, p); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			response.AdminFail(c, response.NotFound)
-			return
-		}
-		logger.Error(ctx, "update model price failed: %v", err)
-		response.AdminFail(c, response.InternalError)
+		h.priceWriteError(c, err)
 		return
 	}
 
@@ -210,16 +206,10 @@ func (h *ModelPriceHandler) UpdatePriceStatus(c *gin.Context) {
 		return
 	}
 
-	if err := h.priceRepo.UpdateStatus(ctx, id, req.Status); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			response.AdminFail(c, response.NotFound)
-			return
-		}
-		logger.Error(ctx, "update model price status failed: %v", err)
-		response.AdminFail(c, response.InternalError)
+	if err := h.priceRepo.UpdateStatus(ctx, id, req.Status, req.Expected); err != nil {
+		h.priceWriteError(c, err)
 		return
 	}
-
 	p.Status = req.Status
 	response.AdminSuccess(c, p)
 }
@@ -232,8 +222,16 @@ func (h *ModelPriceHandler) DeletePrice(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	if err := h.priceRepo.Delete(ctx, id); err != nil {
+	var req struct {
+		Expected *model.PricePlanState `json:"expected"`
+	}
+	if c.Request.ContentLength != 0 && !h.bindAndValidate(c, &req) {
+		return
+	}
+	if err := h.priceRepo.Delete(ctx, id, req.Expected); err != nil {
 		switch {
+		case errors.Is(err, postgresql.ErrPriceChanged):
+			h.priceWriteError(c, err)
 		case errors.Is(err, postgresql.ErrPriceInUse):
 			response.AdminFailMsg(c, response.Conflict, "请先更换或解除模型的价格绑定")
 		case errors.Is(err, gorm.ErrRecordNotFound):
@@ -267,7 +265,7 @@ func (h *ModelPriceHandler) ListPriceModels(c *gin.Context) {
 		return
 	}
 
-	entries, err := h.priceRepo.ListBoundModels(ctx, id)
+	entries, err := h.priceRepo.ListBoundModels(ctx, id, c.Query("include_inherited") == "true")
 	if err != nil {
 		logger.Error(ctx, "list price bound models failed: %v", err)
 		response.AdminFail(c, response.InternalError)
@@ -318,4 +316,20 @@ func (h *ModelPriceHandler) bindAndValidate(c *gin.Context, req interface{}) boo
 		return false
 	}
 	return true
+}
+
+func (h *ModelPriceHandler) priceWriteError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		response.AdminFail(c, response.NotFound)
+	case errors.Is(err, model.ErrInvalidPriceRules):
+		response.AdminFailMsg(c, response.InvalidParams, "请核对各上下文档的标准单价和服务模式倍率")
+	case errors.Is(err, postgresql.ErrPriceChanged), errors.Is(err, gorm.ErrDuplicatedKey):
+		response.AdminFailMsg(c, response.Conflict, "价格方案已更改或名称已被使用，请刷新")
+	case errors.Is(err, postgresql.ErrPlanMigrationPending):
+		response.AdminFailMsg(c, response.Conflict, "账库仍在兼容期，请完成分档迁移后再启用规则")
+	default:
+		logger.Error(c.Request.Context(), "save model price failed: %v", err)
+		response.AdminFail(c, response.InternalError)
+	}
 }

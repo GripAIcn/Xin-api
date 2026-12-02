@@ -154,22 +154,7 @@ func NewPostgres(usdCNYRate float64, adminInitPassword string) *gorm.DB {
 
 	// 第三步：自动迁移（建表）
 	// 顺序按外键依赖排列：先父表后子表
-	if err := db.AutoMigrate(
-		&model.User{},
-		&model.Channel{},
-		&model.ApiKey{},
-		&model.Model{},
-		&model.ModelPrice{},
-		&model.ModelPriceBinding{},
-		&model.RequestLog{},
-		&model.RequestPayload{},
-		&model.BillingRecord{},
-		&model.PendingSettlement{},
-		&model.SettlementLedger{},
-		&model.ChannelMetric{},
-		&model.AuditLog{},
-		&model.ExchangeRate{},
-	); err != nil {
+	if err := migrateLedgerSchema(db, os.Getenv("ENABLE_TIERED_PRICING_MIGRATION") == "true"); err != nil {
 		panic(fmt.Sprintf("数据库自动迁移失败: %v", err))
 	}
 	if err := migratePriceBindingGuard(db); err != nil {

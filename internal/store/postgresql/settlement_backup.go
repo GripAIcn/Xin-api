@@ -73,7 +73,16 @@ func (b *SettlementBackup) store(ctx context.Context, snapshot *settlementSnapsh
 		return fmt.Errorf("persist settlement: %w", pgErr)
 	}
 	// 备用存储仅保留账务数据与日志元信息，请求和响应原文可能包含敏感信息。
-	data, err := json.Marshal(settlementSnapshot{Log: snapshot.Log, Billing: snapshot.Billing})
+	copy := *snapshot
+	copy.Payload = nil
+	key := b.key
+	if copy.Review != nil {
+		// Older gateways must never interpret an unresolved snapshot as a priced bill.
+		key += ":review:v1"
+	} else if copy.Version != 0 {
+		key += ":priced:v1"
+	}
+	data, err := json.Marshal(copy)
 	if err == nil {
 		data, err = json.Marshal(backupEntry{LedgerID: b.ledgerID, Snapshot: data})
 	}
@@ -81,7 +90,7 @@ func (b *SettlementBackup) store(ctx context.Context, snapshot *settlementSnapsh
 		// 首次写入可能已经耗尽前台超时，Redis 交接有自己的期限。
 		backupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		err = b.client.HSetNX(backupCtx, b.key, snapshot.Log.RequestID, data).Err()
+		err = b.client.HSetNX(backupCtx, key, snapshot.Log.RequestID, data).Err()
 	}
 	if err != nil {
 		return fmt.Errorf("persist settlement failed in PostgreSQL and Redis: %w", errors.Join(pgErr, err))
@@ -102,10 +111,15 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 	if b == nil || b.client == nil {
 		return nil
 	}
+	return errors.Join(b.restoreKey(ctx, db, ""), b.restoreKey(ctx, db, ":priced:v1"), b.restoreKey(ctx, db, ":review:v1"))
+}
+
+func (b *SettlementBackup) restoreKey(ctx context.Context, db *gorm.DB, suffix string) error {
+	key := b.key + suffix
 	var cursor uint64
 	var invalid error
 	for {
-		entries, next, err := b.client.HScan(ctx, b.key, cursor, "", 64).Result()
+		entries, next, err := b.client.HScan(ctx, key, cursor, "", 64).Result()
 		if err != nil {
 			return err
 		}
@@ -117,12 +131,32 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 				invalid = fmt.Errorf("invalid settlement or ledger ID for %q; kept in Redis", entries[i])
 				continue
 			}
-			jobs = append(jobs, model.PendingSettlement{RequestID: entries[i], Snapshot: entry.Snapshot})
+			job := model.PendingSettlement{RequestID: entries[i], Snapshot: entry.Snapshot}
+			if suffix == ":priced:v1" {
+				marker := pricedV1Marker
+				job.LastError = &marker
+			}
+			jobs = append(jobs, job)
 			values = append(values, entries[i+1])
 		}
 		if len(jobs) > 0 {
 			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			conflicts, err := enqueueSettlements(writeCtx, db, b.ledgerID, jobs)
+			var conflicts []string
+			var err error
+			if suffix == ":review:v1" {
+				for _, job := range jobs {
+					if reviewErr := enqueueReview(writeCtx, db, b.ledgerID, job); reviewErr != nil {
+						if errors.Is(reviewErr, ErrLedgerChanged) {
+							err = reviewErr
+							break
+						}
+						conflicts = append(conflicts, job.RequestID)
+						invalid = fmt.Errorf("review %s retained for retry: %w", job.RequestID, reviewErr)
+					}
+				}
+			} else {
+				conflicts, err = enqueueSettlements(writeCtx, db, b.ledgerID, jobs)
+			}
 			cancel()
 			if err != nil {
 				return err
@@ -130,13 +164,15 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 			args := make([]any, 0, 2*len(jobs))
 			for i, job := range jobs {
 				if slices.Contains(conflicts, job.RequestID) {
-					invalid = fmt.Errorf("PG request %q has a foreign or unknown owner; kept in Redis", job.RequestID)
+					if suffix != ":review:v1" {
+						invalid = fmt.Errorf("PG request %q has a foreign or unknown owner; kept in Redis", job.RequestID)
+					}
 					continue
 				}
 				args = append(args, job.RequestID, values[i])
 			}
 			if len(args) > 0 {
-				if err := acknowledgeSettlements.Run(ctx, b.client, []string{b.key}, args...).Err(); err != nil {
+				if err := acknowledgeSettlements.Run(ctx, b.client, []string{key}, args...).Err(); err != nil {
 					return err
 				}
 			}

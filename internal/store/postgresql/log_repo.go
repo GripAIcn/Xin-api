@@ -9,12 +9,18 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"Xin-api/config"
 	"Xin-api/internal/form"
 	"Xin-api/internal/model"
 	"Xin-api/pkg/response"
 )
 
 type LogRepo interface {
+	ReadClosure(context.Context, string) (*model.ClosureDetail, error)
+	QueueReview(context.Context, *model.RequestLog, *model.BillingRecord, *model.RequestPayload, *model.SettlementReview) error
+	ListReviews(context.Context, string, int64, string) (*model.ReviewPage, error)
+	RegisterStatement(context.Context, model.StatementEvidence, int64, string) (int64, error)
+	ReviewDecision(context.Context, string, model.ReviewDecision, int64, string, bool) (*model.ReviewPosting, error)
 	// Create 写入一条请求日志（用于登录/充值等仅日志场景）
 	Create(ctx context.Context, log *model.RequestLog) error
 	// CreateWithBilling 先持久化用量快照，再尝试写入日志、扣款和计费流水。
@@ -32,13 +38,18 @@ type LogRepo interface {
 }
 
 type logRepo struct {
-	db     *gorm.DB
-	backup *SettlementBackup
+	db      *gorm.DB
+	backup  *SettlementBackup
+	periods config.BillingPeriods
 }
 
 // NewLogRepo 创建日志仓储
 func NewLogRepo(db *gorm.DB, backup *SettlementBackup) LogRepo {
-	return &logRepo{db: db, backup: backup}
+	return NewLogRepoWithBillingPeriods(db, backup, nil)
+}
+
+func NewLogRepoWithBillingPeriods(db *gorm.DB, backup *SettlementBackup, periods config.BillingPeriods) LogRepo {
+	return &logRepo{db: db, backup: backup, periods: periods}
 }
 
 func (r *logRepo) Create(ctx context.Context, log *model.RequestLog) error {
@@ -268,6 +279,12 @@ func (r *logRepo) ListBilling(ctx context.Context, q form.BillingLogQuery, scope
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
+	for i := range rows {
+		row := &rows[i]
+		if row.Source == model.BillingSourceConsumption {
+			row.Explain(row.EvidenceLogID != nil, row.EvidenceProvider, row.EvidenceMode, row.EvidenceSummary)
+		}
+	}
 	if rows == nil {
 		rows = []model.BillingLogItem{}
 	}
@@ -282,6 +299,21 @@ func (r *logRepo) ListBilling(ctx context.Context, q form.BillingLogQuery, scope
 
 // GetByID 查询日志详情
 func (r *logRepo) GetByID(ctx context.Context, id int64) (*model.LogDetail, error) {
+	var detail *model.LogDetail
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if expected := r.backup.LedgerID(); expected != "" {
+			if _, err := lockSettlementLedger(tx, expected); err != nil {
+				return err
+			}
+		}
+		var err error
+		detail, err = (&logRepo{db: tx}).getLogDetail(ctx, id)
+		return err
+	})
+	return detail, err
+}
+
+func (r *logRepo) getLogDetail(ctx context.Context, id int64) (*model.LogDetail, error) {
 	var log model.RequestLog
 	if err := r.db.WithContext(ctx).First(&log, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -291,6 +323,9 @@ func (r *logRepo) GetByID(ctx context.Context, id int64) (*model.LogDetail, erro
 	}
 
 	detail := &model.LogDetail{
+		RequestedMode: log.RequestedMode, ReportedMode: log.ReportedMode,
+		CacheWriteShortTokens: log.CacheWriteShortTokens, CacheWriteLongTokens: log.CacheWriteLongTokens,
+		CacheWriteUnclassifiedTokens: log.CacheWriteUnclassifiedTokens,
 		LogListItem: model.LogListItem{
 			ID:            log.ID,
 			RequestID:     log.RequestID,
@@ -359,18 +394,47 @@ func (r *logRepo) GetByID(ctx context.Context, id int64) (*model.LogDetail, erro
 	var b model.BillingRecord
 	if err := r.db.WithContext(ctx).Where("request_id = ?", log.RequestID).First(&b).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if log.LogType == model.LogTypeConsumption {
+				var pending int64
+				err := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).Where("request_id=? AND last_error=? AND ledger_id=(SELECT ledger_id FROM settlement_ledgers WHERE slot=1)", log.RequestID, awaitingReview).Count(&pending).Error
+				if err != nil {
+					return nil, err
+				}
+				detail.AwaitingReconciliation = pending != 0
+			}
 			return detail, nil
 		}
 		return nil, err
 	}
 	detail.Billing = toBillingDetail(&b)
+	var audit struct{ Summary, ChargedItems, PlatformItems *string }
+	if b.ReconciliationResult != nil {
+		err := r.db.WithContext(ctx).Table("audit_logs").Select("after->>'summary' AS summary, after->>'charged_items' AS charged_items, after->>'platform_items' AS platform_items").Where("target_type='billing_request' AND action='reconciliation_closed' AND result='success' AND target_id=?", b.RequestID).Scan(&audit).Error
+		if err != nil {
+			return nil, err
+		}
+	}
+	detail.Billing.ChargedItems, detail.Billing.PlatformItems = audit.ChargedItems, audit.PlatformItems
+	detail.Billing.Explain(true, log.Provider, log.ReportedMode, audit.Summary)
 
 	return detail, nil
 }
 
 // toBillingDetail 将计费流水映射为对外计费明细视图
 func toBillingDetail(b *model.BillingRecord) *model.BillingDetail {
+	priceText := func(p *model.Money) *string {
+		if p == nil {
+			return nil
+		}
+		text := p.String()
+		return &text
+	}
 	return &model.BillingDetail{
+		BillingBreakdown: model.BillingBreakdown{BillingMode: b.BillingMode, ReconciliationResult: b.ReconciliationResult,
+			CacheWriteShortTokens: b.CacheWriteShortTokens, CacheWriteLongTokens: b.CacheWriteLongTokens,
+			CacheWriteUnclassifiedTokens: b.CacheWriteUnclassifiedTokens, CacheWriteShortPrice: priceText(b.CacheWriteShortPrice),
+			CacheWriteLongPrice: priceText(b.CacheWriteLongPrice), InputPriceExact: b.InputPrice.String(),
+			OutputPriceExact: b.OutputPrice.String(), CachedInputPriceExact: b.CachedInputPrice.String()},
 		ID:                  b.ID,
 		RequestID:           b.RequestID,
 		Model:               b.Model,
@@ -435,8 +499,26 @@ const billingConsumptionSelect = `SELECT
 	b.output_cost AS output_cost,
 	b.cached_input_cost AS cached_input_cost,
 	b.cache_creation_cost AS cache_creation_cost,
+	b.billing_mode AS billing_mode,
+	b.reconciliation_result AS reconciliation_result,
+	b.cache_write_short_tokens AS cache_write_short_tokens,
+	b.cache_write_long_tokens AS cache_write_long_tokens,
+	b.cache_write_unclassified_tokens AS cache_write_unclassified_tokens,
+	b.input_price::text AS input_price_exact,
+	b.output_price::text AS output_price_exact,
+	b.cached_input_price::text AS cached_input_price_exact,
+	b.cache_write_short_price::text AS cache_write_short_price,
+	b.cache_write_long_price::text AS cache_write_long_price,
+	l.id AS evidence_log_id,
+	l.provider AS evidence_provider,
+	l.reported_mode AS evidence_mode,
+	a.after->>'summary' AS evidence_summary,
+	a.after->>'charged_items' AS charged_items,
+	a.after->>'platform_items' AS platform_items,
 	b.created_at AS created_at
 FROM billing_records b
+LEFT JOIN request_logs l ON l.request_id=b.request_id AND l.user_id=b.user_id
+LEFT JOIN audit_logs a ON b.reconciliation_result IS NOT NULL AND a.target_id=b.request_id AND a.target_type='billing_request' AND a.action='reconciliation_closed' AND a.result='success'
 LEFT JOIN users u ON u.id = b.user_id`
 
 // billingEntrySelect 账单「充值 / 退款」分支（来源 request_logs，入账）。
@@ -472,6 +554,22 @@ const billingEntrySelect = `SELECT
 	0::numeric AS output_cost,
 	0::numeric AS cached_input_cost,
 	0::numeric AS cache_creation_cost,
+	NULL::text AS billing_mode,
+	NULL::text AS reconciliation_result,
+	NULL::bigint AS cache_write_short_tokens,
+	NULL::bigint AS cache_write_long_tokens,
+	NULL::bigint AS cache_write_unclassified_tokens,
+	NULL::text AS input_price_exact,
+	NULL::text AS output_price_exact,
+	NULL::text AS cached_input_price_exact,
+	NULL::text AS cache_write_short_price,
+	NULL::text AS cache_write_long_price,
+	NULL::bigint AS evidence_log_id,
+	NULL::text AS evidence_provider,
+	NULL::text AS evidence_mode,
+	NULL::text AS evidence_summary,
+	NULL::text AS charged_items,
+	NULL::text AS platform_items,
 	r.created_at AS created_at
 FROM request_logs r
 LEFT JOIN users u ON u.id = r.user_id`

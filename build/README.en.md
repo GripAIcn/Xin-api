@@ -135,6 +135,7 @@ See [.env.example](../.env.example) for the full list. Common entries:
 | `PROXY_STREAM_IDLE_TIMEOUT` | `300s` | Upstream stream idle limit; stream is ended on timeout (`0` disables) |
 | `LOG_REQUEST_BODY` / `LOG_RESPONSE_BODY` | `false` | Persist raw request/response bodies |
 | `USD_CNY_RATE` | `7.2` | Settlement rate for USD-priced models |
+| `BILLING_STATEMENT_PERIODS` | `[]` | Statement intervals keyed by ledger and channel. Partial and zero-charge closures require a matching, completed period. See the [environment example](../.env.example) for the JSON format. |
 
 > After editing ports or credentials in `.env`, run `docker compose up -d` to recreate containers.
 > Changing `PROXY_PORT` alone requires no Nginx edit — the template picks up the new upstream port.
@@ -174,7 +175,17 @@ Records in the legacy Redis hash `xin:billing:pending_settlements` have no ledge
 2. Read `SELECT ledger_id FROM settlement_ledgers WHERE slot = 1` in the target ledger. Using that instance's configuration, run `docker compose exec app ./xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID` with the verified values. It checks the ledger UUID and atomically moves the selected entry to its recovery queue.
 3. Verify the charge by request ID in the target ledger's `billing_records` table.
 
-Recovery pauses snapshots with invalid data and records the reason. Run `SELECT request_id, last_error FROM pending_settlements WHERE last_error IS NOT NULL` to list entries that need attention. After verifying the original usage and prices, correct the affected snapshot and clear its `last_error` in the same transaction to resume recovery.
+The current worker automatically posts priced snapshots marked `pending_priced_v1`. An administrator resolves `awaiting_reconciliation` jobs in the billing console by registering evidence, previewing the charge, and confirming closure. Preserve both markers. The corresponding Redis hashes are `xin:billing:pending_settlements:<UUID>:priced:v1` and `xin:billing:pending_settlements:<UUID>:review:v1`. During a rolling upgrade, the current gateways recover these hashes.
+
+Use the query below to find jobs paused because of invalid data in this ledger. After verifying the original usage and prices, correct the snapshot and restore its marker in the same transaction. Use `pending_priced_v1` for a current priced snapshot, `awaiting_reconciliation` for a review, and SQL `NULL` for a legacy priced snapshot.
+
+```sql
+SELECT request_id, last_error
+FROM pending_settlements
+WHERE ledger_id = (SELECT ledger_id FROM settlement_ledgers WHERE slot = 1)
+  AND last_error IS NOT NULL
+  AND last_error NOT IN ('pending_priced_v1', 'awaiting_reconciliation');
+```
 
 ```bash
 # Status including health check results

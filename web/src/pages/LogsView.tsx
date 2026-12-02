@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 
+import BillingUsageBreakdown from '@/components/BillingUsageBreakdown'
 import PageHeader from '@/components/PageHeader'
 import { DotBadge } from '@/components/StatusBadge'
 import { Button } from '@/components/ui/button'
@@ -178,6 +179,18 @@ function LogDetailContent({
         </InfoGrid>
       </Section>
 
+      {detail.log_type === 'consumption' && (
+        <Section title="上游模式与写入用量">
+          <InfoGrid>
+            <InfoItem label="请求模式" value={dash(detail.requested_mode)} />
+            <InfoItem label="上游回报模式" value={dash(detail.reported_mode)} />
+            <InfoItem label="短时写入 tokens" value={dash(detail.cache_write_short_tokens)} />
+            <InfoItem label="长时写入 tokens" value={dash(detail.cache_write_long_tokens)} />
+            <InfoItem label="时长未分类 tokens" value={dash(detail.cache_write_unclassified_tokens)} />
+          </InfoGrid>
+        </Section>
+      )}
+      {billing && <BillingUsageBreakdown bill={billing} currency={currency} auditRequestID={isAdmin ? detail.request_id : undefined} />}
       <Section title="计价表明细">
         {billing ? (
           <div className="space-y-4">
@@ -188,15 +201,15 @@ function LogDetailContent({
               <InfoGrid>
                 <InfoItem
                   label="输入单价"
-                  value={dash(billing.price.input_price)}
+                  value={dash(billing.input_price_exact ?? billing.price.input_price)}
                 />
                 <InfoItem
                   label="输出单价"
-                  value={dash(billing.price.output_price)}
+                  value={dash(billing.output_price_exact ?? billing.price.output_price)}
                 />
                 <InfoItem
                   label="缓存输入单价"
-                  value={dash(billing.price.cached_input_price)}
+                  value={dash(billing.cached_input_price_exact ?? billing.price.cached_input_price)}
                 />
                 <InfoItem
                   label="缓存创建单价"
@@ -295,7 +308,7 @@ function LogDetailContent({
             </div>
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">无计费记录</p>
+          <p className="text-sm text-muted-foreground">{detail.awaiting_reconciliation ? '待核对，尚未扣款' : '无计费记录'}</p>
         )}
       </Section>
 

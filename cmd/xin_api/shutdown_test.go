@@ -189,11 +189,15 @@ func TestSIGTERMSettlesCompletedAndActiveStreams(t *testing.T) {
 	if err := db.First(&ledger).Error; err != nil {
 		t.Fatal(err)
 	}
-	key := "xin:billing:pending_settlements:" + ledger.LedgerID
+	legacyKey := "xin:billing:pending_settlements:" + ledger.LedgerID
+	key := legacyKey + ":priced:v1"
 	defer client.HDel(context.Background(), key, completed, active)
 	for _, id := range []string{completed, active} {
 		if present, err := client.HExists(ctx, key, id).Result(); err != nil || !present {
 			t.Fatalf("missing Redis handoff for stream %q: %v", id, err)
+		}
+		if present, err := client.HExists(ctx, legacyKey, id).Result(); err != nil || present {
+			t.Fatalf("legacy worker can claim priced stream %q: %v", id, err)
 		}
 	}
 	backup, err := postgresql.OpenSettlementBackup(db, client)
@@ -216,7 +220,8 @@ func TestSIGTERMSettlesCompletedAndActiveStreams(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for _, bill := range bills {
-		if bill.InputTokens != 10 || bill.OutputTokens != 42 || bill.SettleCost.String() != "0.42" {
+		if bill.InputTokens != 10 || bill.OutputTokens != 42 || bill.SettleCost.String() != "0.42" ||
+			bill.BillingMode == nil || *bill.BillingMode != "standard" {
 			t.Fatalf("unexpected recovered bill: %+v", bill)
 		}
 	}

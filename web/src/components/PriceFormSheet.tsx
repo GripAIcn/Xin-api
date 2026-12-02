@@ -1,26 +1,8 @@
 import { useEffect, useState } from 'react'
-import { zodResolver } from '@hookform/resolvers/zod'
-import { useForm } from 'react-hook-form'
+import { Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { z } from 'zod'
-
 import { Button } from '@/components/ui/button'
-import {
-  Form,
-  FormControl,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage,
-} from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import {
   Sheet,
   SheetContent,
@@ -29,53 +11,25 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
-import { createPrice, updatePrice } from '@/api/modules/prices'
-import type { ModelPrice } from '@/types/api'
-
-// 单价字段：非空且为不小于 0 的数字
-const priceField = (message: string) =>
-  z
-    .string()
-    .min(1, message)
-    .refine(
-      (v) => Number.isFinite(Number(v)) && Number(v) >= 0,
-      '请输入不小于 0 的数字',
-    )
-
-const priceFormSchema = z.object({
-  name: z.string().min(1, '请输入方案名'),
-  input_price: priceField('请输入输入单价'),
-  output_price: priceField('请输入输出单价'),
-  cached_input_price: priceField('请输入缓存命中单价'),
-  cache_creation_price: priceField('请输入缓存创建单价'),
-  currency: z.enum(['USD', 'CNY'], { message: '请选择币种' }),
-  status: z.enum(['active', 'disabled']),
-})
-
-type PriceFormValues = z.infer<typeof priceFormSchema>
-
-const EMPTY_FORM: PriceFormValues = {
-  name: '',
-  input_price: '0',
-  output_price: '0',
-  cached_input_price: '0',
-  cache_creation_price: '0',
-  currency: 'USD',
-  status: 'active',
-}
-
-// 编辑态币种统一转大写，非法值兜底 USD
-const normalizeCurrency = (value: string): PriceFormValues['currency'] => {
-  const upper = value.toUpperCase()
-  return upper === 'CNY' ? 'CNY' : 'USD'
-}
+import { createPrice, fetchPriceModels, updatePrice } from '@/api/modules/prices'
+import {
+  buildPriceRules,
+  editTiers,
+  effectiveRate,
+  emptyTier,
+  modeLabels,
+  pricePlanState,
+  rateKeys,
+  rateLabels,
+} from '@/lib/price-plan'
+import type { TierDraft } from '@/lib/price-plan'
+import type { ModelPrice, PriceBoundModelEntry } from '@/types/api'
 
 interface PriceFormSheetProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 编辑态：被编辑的价格方案；新增态传 null */
   editing: ModelPrice | null
-  /** 保存成功后回调（用于刷新列表） */
+  template?: ModelPrice | null
   onSuccess: () => void
 }
 
@@ -83,216 +37,293 @@ export default function PriceFormSheet({
   open,
   onOpenChange,
   editing,
+  template,
   onSuccess,
 }: PriceFormSheetProps) {
-  const [submitting, setSubmitting] = useState(false)
-  const isEdit = editing !== null
+  const [name, setName] = useState('')
+  const [currency, setCurrency] = useState('USD')
+  const [tiers, setTiers] = useState<TierDraft[]>([emptyTier()])
+  const [saving, setSaving] = useState(false)
+  const [affected, setAffected] = useState<PriceBoundModelEntry[]>([])
+  const [impactError, setImpactError] = useState(false)
 
-  const form = useForm<PriceFormValues>({
-    resolver: zodResolver(priceFormSchema),
-    defaultValues: EMPTY_FORM,
-  })
-
-  // 打开时按编辑态填充表单初值
   useEffect(() => {
     if (!open) return
-    if (editing) {
-      form.reset({
-        name: editing.name,
-        input_price: String(editing.input_price),
-        output_price: String(editing.output_price),
-        cached_input_price: String(editing.cached_input_price),
-        cache_creation_price: String(editing.cache_creation_price),
-        currency: normalizeCurrency(editing.currency),
-        status: editing.status,
-      })
-    } else {
-      form.reset(EMPTY_FORM)
+    const initial = editing ?? template
+    setName(editing?.name ?? '')
+    setCurrency(initial?.currency ?? 'USD')
+    setTiers(initial ? editTiers(initial.rules) : [emptyTier()])
+    setAffected([])
+    setImpactError(false)
+    let cancelled = false
+    if (editing)
+      void fetchPriceModels(editing.id)
+        .then((rows) => {
+          if (!cancelled) setAffected(rows)
+        })
+        .catch(() => {
+          if (!cancelled) setImpactError(true)
+        })
+    return () => {
+      cancelled = true
     }
-  }, [open, editing, form])
+  }, [open, editing, template])
 
-  const onSubmit = async (values: PriceFormValues) => {
-    setSubmitting(true)
+  function changeTier(i: number, update: Partial<TierDraft>) {
+    setTiers((current) => current.map((t, n) => (n === i ? { ...t, ...update } : t)))
+  }
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault()
+    if (saving) return
+    setSaving(true)
     try {
-      const base = {
-        name: values.name.trim(),
-        input_price: Number(values.input_price),
-        output_price: Number(values.output_price),
-        cached_input_price: Number(values.cached_input_price),
-        cache_creation_price: Number(values.cache_creation_price),
-        currency: values.currency,
-      }
-      if (editing) {
-        await updatePrice(editing.id, { ...base, status: values.status })
-        toast.success('价格方案更新成功')
-      } else {
-        await createPrice(base)
-        toast.success('价格方案创建成功')
-      }
+      if (!name.trim()) throw new Error('请输入价格方案名')
+      const data = { name: name.trim(), currency, rules: buildPriceRules(tiers) }
+      if (editing)
+        await updatePrice(editing.id, {
+          ...data,
+          status: editing.status,
+          expected: pricePlanState(editing),
+        })
+      else await createPrice(data)
+      toast.success('价格方案已保存')
       onOpenChange(false)
       onSuccess()
     } catch (e) {
-      toast.error(e instanceof Error && e.message ? e.message : '保存失败')
+      toast.error(e instanceof Error ? e.message : '保存失败')
     } finally {
-      setSubmitting(false)
+      setSaving(false)
     }
   }
 
+  const modes = Object.keys(tiers[0]?.modes ?? {})
+  const singleStandard = tiers.length === 1 && modes.length === 0
+  const unifiedWrite = singleStandard && !tiers[0]?.splitPrices
   return (
-    <Sheet
-      open={open}
-      onOpenChange={(value) => {
-        onOpenChange(value)
-      }}
-    >
-      <SheetContent className="overflow-y-auto sm:max-w-xl">
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="overflow-y-auto sm:max-w-2xl">
         <SheetHeader>
-          <SheetTitle>{isEdit ? '编辑价格方案' : '新增价格方案'}</SheetTitle>
-          <SheetDescription className="sr-only">
-            填写价格方案信息
-          </SheetDescription>
+          <SheetTitle>
+            {editing ? '编辑价格方案' : template ? '复制价格方案' : '新增价格方案'}
+          </SheetTitle>
+          <SheetDescription>按每百万 token 配置标准单价。渠道模型绑定整套价格。</SheetDescription>
         </SheetHeader>
-
-        <Form {...form}>
-          <form
-            onSubmit={(event) => {
-              void form.handleSubmit(onSubmit)(event)
-            }}
-            className="space-y-4 px-4 pb-4"
-          >
-            <FormField
-              control={form.control}
-              name="name"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>方案名</FormLabel>
-                  <FormControl>
-                    <Input placeholder="例如：GPT-4o 标准价" {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-
-            <div className="grid grid-cols-2 gap-4">
-              <FormField
-                control={form.control}
-                name="input_price"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>输入单价</FormLabel>
-                    <FormControl>
-                      <Input inputMode="decimal" placeholder="≥ 0" {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
+        <form onSubmit={save} className="space-y-5 px-4 pb-4">
+          <div className="grid grid-cols-[1fr_6rem] gap-3">
+            <label className="grid gap-1 text-sm">
+              方案名
+              <Input
+                required
+                maxLength={128}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
               />
-              <FormField
-                control={form.control}
-                name="output_price"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>输出单价</FormLabel>
-                    <FormControl>
-                      <Input inputMode="decimal" placeholder="≥ 0" {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name="cached_input_price"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>缓存命中单价</FormLabel>
-                    <FormControl>
-                      <Input inputMode="decimal" placeholder="≥ 0" {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name="cache_creation_price"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>缓存创建单价</FormLabel>
-                    <FormControl>
-                      <Input inputMode="decimal" placeholder="≥ 0" {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-            </div>
-
-            <FormField
-              control={form.control}
-              name="currency"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>币种</FormLabel>
-                  <Select value={field.value} onValueChange={field.onChange}>
-                    <FormControl>
-                      <SelectTrigger className="w-full">
-                        <SelectValue placeholder="请选择币种" />
-                      </SelectTrigger>
-                    </FormControl>
-                    <SelectContent>
-                      <SelectItem value="USD">USD</SelectItem>
-                      <SelectItem value="CNY">CNY</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-
-            {isEdit && (
-              <FormField
-                control={form.control}
-                name="status"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>状态</FormLabel>
-                    <Select value={field.value} onValueChange={field.onChange}>
-                      <FormControl>
-                        <SelectTrigger className="w-full">
-                          <SelectValue />
-                        </SelectTrigger>
-                      </FormControl>
-                      <SelectContent>
-                        <SelectItem value="active">启用</SelectItem>
-                        <SelectItem value="disabled">禁用</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-            )}
-
-            <p className="text-xs text-muted-foreground">
-              单价单位为「币种 / 1M tokens」；USD 定价的消费会按管理端配置的汇率折算为 CNY 扣减余额。
-            </p>
-
-            <SheetFooter className="p-0 sm:flex-row sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => onOpenChange(false)}
+            </label>
+            <label className="grid gap-1 text-sm">
+              币种
+              <select
+                className="rounded-md border bg-background px-2"
+                value={currency}
+                onChange={(e) => setCurrency(e.target.value)}
               >
-                取消
-              </Button>
-              <Button type="submit" disabled={submitting}>
-                {submitting ? '保存中...' : '保存'}
-              </Button>
-            </SheetFooter>
-          </form>
-        </Form>
+                <option>USD</option>
+                <option>CNY</option>
+              </select>
+            </label>
+          </div>
+          {tiers.map((tier, index) => (
+            <fieldset key={index} className="space-y-3 rounded-lg border px-4 pb-4">
+              <legend className="px-1 font-medium">{index === 0 ? '基础档' : '长上下文档'}</legend>
+              {index > 0 && (
+                <div className="flex items-end gap-2">
+                  <label className="grid flex-1 gap-1 text-sm">
+                    总输入下界（含，token）
+                    <Input
+                      inputMode="numeric"
+                      required
+                      value={tier.minimum}
+                      onChange={(e) => changeTier(index, { minimum: e.target.value })}
+                    />
+                  </label>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setTiers((current) => current.slice(0, 1))}
+                  >
+                    移除长档
+                  </Button>
+                </div>
+              )}
+              {singleStandard && (
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={unifiedWrite}
+                    onChange={(e) =>
+                      changeTier(index, {
+                        splitPrices: !e.target.checked,
+                        rates: e.target.checked
+                          ? {
+                              ...tier.rates,
+                              cache_write_long_price: tier.rates.cache_write_short_price,
+                            }
+                          : tier.rates,
+                      })
+                    }
+                  />
+                  使用旧版统一缓存写入价
+                </label>
+              )}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                {rateKeys
+                  .filter((key) => !unifiedWrite || key !== 'cache_write_long_price')
+                  .map((key) => (
+                    <label key={key} className="grid gap-1 text-sm">
+                      {unifiedWrite && key === 'cache_write_short_price'
+                        ? '缓存写入'
+                        : rateLabels[key]}
+                      <Input
+                        inputMode="decimal"
+                        required
+                        placeholder="免费填 0"
+                        value={tier.rates[key]}
+                        onChange={(e) =>
+                          changeTier(index, {
+                            rates: {
+                              ...tier.rates,
+                              [key]: e.target.value,
+                              ...(unifiedWrite && key === 'cache_write_short_price'
+                                ? { cache_write_long_price: e.target.value }
+                                : {}),
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+              </div>
+              {modes.map((mode) => (
+                <div key={mode} className="space-y-1 border-t pt-3">
+                  <label className="flex items-center justify-between gap-3 text-sm">
+                    {modeLabels[mode] ?? mode} 倍率
+                    <Input
+                      className="w-28"
+                      required
+                      inputMode="decimal"
+                      value={tier.modes[mode]}
+                      onChange={(e) =>
+                        changeTier(index, { modes: { ...tier.modes, [mode]: e.target.value } })
+                      }
+                    />
+                  </label>
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-muted-foreground sm:grid-cols-3">
+                    {rateKeys.map((key) => (
+                      <div key={key}>
+                        <dt>{rateLabels[key]}</dt>
+                        <dd className="break-all font-mono">
+                          {effectiveRate(tier.rates[key], tier.modes[mode] ?? '')}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
+            </fieldset>
+          ))}
+          {tiers.length === 1 && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() =>
+                setTiers((current) => [
+                  ...current.map((t) => ({ ...t, splitPrices: true })),
+                  { ...emptyTier(''), modes: { ...current[0]?.modes } },
+                ])
+              }
+            >
+              <Plus />
+              添加长上下文档
+            </Button>
+          )}
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">服务模式</legend>
+            <div className="flex flex-wrap gap-2">
+              {modes.map((mode) => (
+                <Button
+                  key={mode}
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`移除 ${modeLabels[mode] ?? mode}`}
+                  onClick={() =>
+                    setTiers((current) =>
+                      current.map((t) => {
+                        const next = { ...t.modes }
+                        delete next[mode]
+                        return { ...t, modes: next }
+                      }),
+                    )
+                  }
+                >
+                  {modeLabels[mode] ?? mode}
+                  <X />
+                </Button>
+              ))}
+            </div>
+            <select
+              aria-label="添加服务模式"
+              className="rounded-md border bg-background px-2 py-1.5 text-sm"
+              value=""
+              onChange={(e) => {
+                const mode = e.target.value
+                if (mode)
+                  setTiers((current) =>
+                    current.map((t) => ({
+                      ...t,
+                      splitPrices: true,
+                      modes: { ...t.modes, [mode]: '' },
+                    })),
+                  )
+              }}
+            >
+              <option value="">添加服务模式…</option>
+              {Object.entries(modeLabels)
+                .filter(([id]) => !modes.includes(id))
+                .map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+            </select>
+          </fieldset>
+          {impactError && (
+            <p role="status" className="text-sm text-muted-foreground">
+              受影响的模型列表暂时无法读取。
+            </p>
+          )}
+          {affected.length > 0 && (
+            <details className="text-sm">
+              <summary>受影响的渠道模型（{affected.length}）</summary>
+              <ul className="mt-2 space-y-1">
+                {affected.map((m) => (
+                  <li key={m.model_id}>
+                    {m.channel_name} / {m.model_name} ·{' '}
+                    {m.price_source === 'inherited' ? '同名继承' : '直接绑定'}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          <SheetFooter className="p-0 sm:flex-row sm:justify-end">
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving ? '保存中…' : '保存'}
+            </Button>
+          </SheetFooter>
+        </form>
       </SheetContent>
     </Sheet>
   )

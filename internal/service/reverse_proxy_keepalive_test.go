@@ -44,8 +44,9 @@ var pingEncoder = fakeEncoder{keepalive: []byte(": ping\n\n")}
 // 但输出用量仍保留；输入侧存在时正常采集缓存明细
 func TestMergeMetaUsageFallback(t *testing.T) {
 	var outputOnly ForwardResult
-	outputOnly.mergeMeta(parseOpenAIMeta([]byte(
-		`{"usage":{"prompt_tokens":0,"completion_tokens":7,"total_tokens":7}}`)), false)
+	outputOnly.observeUsage("openai", []byte(
+		`{"usage":{"prompt_tokens":0,"completion_tokens":7,"total_tokens":7}}`))
+	outputOnly.finishUsage("openai")
 	if outputOnly.HasUsage {
 		t.Fatal("输入侧为 0 时不应标记 HasUsage")
 	}
@@ -54,9 +55,10 @@ func TestMergeMetaUsageFallback(t *testing.T) {
 	}
 
 	var full ForwardResult
-	full.mergeMeta(parseOpenAIMeta([]byte(
+	full.observeUsage("openai", []byte(
 		`{"usage":{"prompt_tokens":160,"completion_tokens":5,"total_tokens":165,`+
-			`"prompt_tokens_details":{"cached_tokens":100,"cache_creation_tokens":50}}}`)), false)
+			`"prompt_tokens_details":{"cached_tokens":100,"cache_creation_tokens":50}}}`))
+	full.finishUsage("openai")
 	if !full.HasUsage || full.InputTokens != 160 || full.OutputTokens != 5 {
 		t.Fatalf("usage = %+v", full)
 	}
@@ -234,6 +236,9 @@ func TestForwardNonStreamBodyReadTimeout(t *testing.T) {
 	var te *ErrUpstreamTimeout
 	if !errors.As(err, &te) || te.Stage != "body" {
 		t.Fatalf("期望 body 读取超时错误, got %v", err)
+	}
+	if !res.ConsumptionPossible {
+		t.Fatal("a 200 accepted before the body timed out must not be retried")
 	}
 	if res.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("超时状态码 = %d, 期望 504", res.StatusCode)

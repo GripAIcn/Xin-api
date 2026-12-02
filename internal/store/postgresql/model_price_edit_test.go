@@ -14,7 +14,7 @@ import (
 
 func TestPostgresModelPricingAcrossVersions(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := migratePriceBindingGuard(db); err != nil {
@@ -69,7 +69,7 @@ func TestPostgresModelPricingAcrossVersions(t *testing.T) {
 			if err := <-done; err == nil || (first == "legacy bind" && !errors.Is(err, ErrPriceInUse)) {
 				t.Fatalf("second operation: %v", err)
 			}
-			route, err := NewChannelRepo(db).ResolveModelRoute(ctx, ch.ID, m.Name)
+			route, err := NewChannelRepo(db).ResolveModelRoute(ctx, ch.ID, m.Name, "")
 			if first == "new delete" {
 				if !errors.Is(err, gorm.ErrRecordNotFound) {
 					t.Fatalf("failed legacy bind left route: %+v %v", route, err)
@@ -87,7 +87,7 @@ func TestPostgresModelPricingAcrossVersions(t *testing.T) {
 			if err == nil {
 				t.Fatal("legacy delete implicitly unbound a live model")
 			}
-			route, err = NewChannelRepo(db).ResolveModelRoute(ctx, ch.ID, m.Name)
+			route, err = NewChannelRepo(db).ResolveModelRoute(ctx, ch.ID, m.Name, "")
 			if err != nil || route.Price == nil || route.Price.OutputPrice.String() != "5" {
 				t.Fatalf("legacy writes left unpriced route: %+v %v", route, err)
 			}
@@ -106,7 +106,7 @@ func TestPostgresModelPricingAcrossVersions(t *testing.T) {
 func TestPostgresStaleModelEditorPreservesPricing(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
 	ctx := context.Background()
-	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)
 	}
 	ch := model.Channel{Name: "c", Provider: "openai", Protocol: model.StringArray{"chat"}}
@@ -147,7 +147,7 @@ func TestPostgresStaleModelEditorPreservesPricing(t *testing.T) {
 			t.Fatalf("stale change got %v", err)
 		}
 	}
-	route, err := repo.ResolveModelRoute(ctx, ch.ID, m.Name)
+	route, err := repo.ResolveModelRoute(ctx, ch.ID, m.Name, "")
 	if err != nil || route.UpstreamModel != "paid" || route.Price == nil || route.Price.OutputPrice.String() != "5" || route.Price.Ratio != 2 {
 		t.Fatalf("stale edit changed route: %+v %v", route, err)
 	}

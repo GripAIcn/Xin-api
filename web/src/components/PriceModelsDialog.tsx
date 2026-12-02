@@ -28,11 +28,7 @@ interface PriceModelsDialogProps {
   onOpenChange: (open: boolean) => void
 }
 
-export default function PriceModelsDialog({
-  price,
-  open,
-  onOpenChange,
-}: PriceModelsDialogProps) {
+export default function PriceModelsDialog({ price, open, onOpenChange }: PriceModelsDialogProps) {
   const [entries, setEntries] = useState<PriceBoundModelEntry[]>([])
   const [loading, setLoading] = useState(false)
 
@@ -48,9 +44,7 @@ export default function PriceModelsDialog({
         if (!cancelled) setEntries(data || [])
       } catch (e) {
         if (!cancelled) {
-          toast.error(
-            e instanceof Error && e.message ? e.message : '加载绑定模型失败',
-          )
+          toast.error(e instanceof Error && e.message ? e.message : '加载绑定模型失败')
         }
       } finally {
         if (!cancelled) setLoading(false)
@@ -69,7 +63,7 @@ export default function PriceModelsDialog({
         <SheetHeader>
           <SheetTitle>{price?.name ?? '绑定模型'}</SheetTitle>
           <SheetDescription>
-            {loading ? '加载中...' : `共 ${entries.length} 个绑定模型`}
+            {loading ? '加载中...' : `共 ${entries.length} 个受影响模型`}
           </SheetDescription>
         </SheetHeader>
 
@@ -88,29 +82,25 @@ export default function PriceModelsDialog({
             <TableBody>
               {entries.length === 0 ? (
                 <TableRow>
-                  <TableCell
-                    colSpan={6}
-                    className="h-24 text-center text-muted-foreground"
-                  >
-                    {loading ? '加载中...' : '暂无绑定模型'}
+                  <TableCell colSpan={6} className="h-24 text-center text-muted-foreground">
+                    {loading ? '加载中...' : '暂无受影响模型'}
                   </TableCell>
                 </TableRow>
               ) : (
                 entries.map((entry) => {
                   const active = entry.model_status === 'active'
                   return (
-                    <TableRow key={entry.binding_id}>
+                    <TableRow key={entry.model_id}>
                       <TableCell className="font-medium">
                         {entry.model_name}
+                        <div className="text-xs font-normal text-muted-foreground">
+                          {entry.price_source === 'direct' ? '直接绑定' : '同名继承'}
+                        </div>
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">
-                            {entry.channel_name}
-                          </span>
-                          <Badge variant="secondary">
-                            {entry.channel_provider}
-                          </Badge>
+                          <span className="font-medium">{entry.channel_name}</span>
+                          <Badge variant="secondary">{entry.channel_provider}</Badge>
                         </div>
                       </TableCell>
                       <TableCell>
@@ -125,9 +115,7 @@ export default function PriceModelsDialog({
                         </DotBadge>
                       </TableCell>
                       <TableCell>
-                        <DotBadge
-                          tone={channelStatusTone(entry.channel_status)}
-                        >
+                        <DotBadge tone={channelStatusTone(entry.channel_status)}>
                           {channelStatusLabel(entry.channel_status)}
                         </DotBadge>
                       </TableCell>

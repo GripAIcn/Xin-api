@@ -22,6 +22,11 @@ const (
 // 每列均带 gorm column tag，与 ListBilling 中 UNION ALL 的列别名一一对应。
 // amount 带符号：消费为负（-total_cost）、充值/退款为正（+total_cost）。
 type BillingLogItem struct {
+	BillingBreakdown    `gorm:"embedded"`
+	EvidenceLogID       *int64    `json:"-"`
+	EvidenceProvider    *string   `json:"-"`
+	EvidenceMode        *string   `json:"-"`
+	EvidenceSummary     *string   `json:"-"`
 	ID                  int64     `gorm:"column:id" json:"id"`
 	Source              string    `gorm:"column:source" json:"source"`
 	RequestID           string    `gorm:"column:request_id" json:"request_id"`

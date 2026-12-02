@@ -60,7 +60,7 @@ func TestCutoverKeepsAuthorizedUsageInItsOriginalLedger(t *testing.T) {
 	if err != nil || len(list) != 0 {
 		t.Fatalf("read clone channels: %+v %v", list, err)
 	}
-	route, err := channels.ResolveModelRoute(owner, 1, "m")
+	route, err := channels.ResolveModelRoute(owner, 1, "m", "")
 	if !errors.Is(err, gorm.ErrRecordNotFound) || route != nil {
 		t.Fatalf("read clone route: %+v %v", route, err)
 	}

@@ -91,7 +91,7 @@ func (t *ChannelTester) TestChannel(ctx context.Context, channelID int64, modelN
 	}
 
 	// 并发测试所有模型，但限制并发数
-	result.Results = t.testModelsConcurrent(ctx, channel.BaseURL, channel.APIKey, targets)
+	result.Results = t.testModelsConcurrent(ctx, channel.BaseURL, channel.APIKey, channel.Provider, targets)
 
 	return result, nil
 }
@@ -156,7 +156,7 @@ type modelTarget struct {
 }
 
 // testModelsConcurrent 并发测试多个模型
-func (t *ChannelTester) testModelsConcurrent(ctx context.Context, baseURL, apiKey string, targets []modelTarget) []ModelTestResult {
+func (t *ChannelTester) testModelsConcurrent(ctx context.Context, baseURL, apiKey, provider string, targets []modelTarget) []ModelTestResult {
 	// 初始化为空切片而非 nil，避免「无待测模型」时返回 JSON null 导致前端解析崩溃
 	results := make([]ModelTestResult, 0, len(targets))
 	var mu sync.Mutex
@@ -172,7 +172,7 @@ func (t *ChannelTester) testModelsConcurrent(ctx context.Context, baseURL, apiKe
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			result := t.testSingleModel(ctx, baseURL, apiKey, tg)
+			result := t.testSingleModel(ctx, baseURL, apiKey, provider, tg)
 
 			mu.Lock()
 			results = append(results, result)
@@ -184,12 +184,12 @@ func (t *ChannelTester) testModelsConcurrent(ctx context.Context, baseURL, apiKe
 	return results
 }
 
-func (t *ChannelTester) testSingleModel(ctx context.Context, baseURL, apiKey string, target modelTarget) ModelTestResult {
+func (t *ChannelTester) testSingleModel(ctx context.Context, baseURL, apiKey, provider string, target modelTarget) ModelTestResult {
 	modelName := target.name
 	start := time.Now()
 
 	// 构造测试请求（使用上游真实模型名）
-	reqBody := form.ChatCompletionRequest{
+	var reqBody any = form.ChatCompletionRequest{
 		Model: target.upstream,
 		Messages: []form.ChatMessage{
 			{Role: "user", Content: "hi"},
@@ -198,6 +198,11 @@ func (t *ChannelTester) testSingleModel(ctx context.Context, baseURL, apiKey str
 		Stream:    false,
 	}
 
+	endpoint := "/v1/chat/completions"
+	if provider == "openai_responses" {
+		endpoint = "/v1/responses"
+		reqBody = map[string]any{"model": target.upstream, "input": "hi", "stream": false}
+	}
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
 		return ModelTestResult{
@@ -209,7 +214,7 @@ func (t *ChannelTester) testSingleModel(ctx context.Context, baseURL, apiKey str
 	}
 
 	// 构建请求 URL
-	url := joinUpstreamURL(baseURL, "/v1/chat/completions")
+	url := joinUpstreamURL(baseURL, endpoint)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBody))
 	if err != nil {

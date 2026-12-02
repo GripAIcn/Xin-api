@@ -7,9 +7,16 @@ import (
 	"strings"
 )
 
+// MeteringOptions describes the selected channel/model. It is local metadata.
+type MeteringOptions struct {
+	VerifiedCacheWrite30m12h bool   `json:"verified_cache_write_30m_12h,omitempty"`
+	ModeProtocol             string `json:"mode_protocol,omitempty"`
+}
+
 // UpstreamRequest 上游请求抽象：由适配器根据入站 OpenAI Chat 请求构造
 // reverse_proxy 直接使用其 Method/Endpoint/Body/Headers 发起请求，不再自行拼装
 type UpstreamRequest struct {
+	MeteringOptions
 	Method   string            // HTTP 方法，通常为 POST
 	Endpoint string            // 上游 API 路径（相对渠道 BaseURL），如 /v1/chat/completions
 	Body     []byte            // 已完成协议转换的请求体

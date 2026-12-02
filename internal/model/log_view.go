@@ -26,16 +26,18 @@ type LogListItem struct {
 
 // PriceSnapshot 计价单价快照（billing_records 单价 + ratio + 币种）
 type PriceSnapshot struct {
-	InputPrice         Money   `json:"input_price"`
-	OutputPrice        Money   `json:"output_price"`
-	CachedInputPrice   Money   `json:"cached_input_price"`
-	CacheCreationPrice Money   `json:"cache_creation_price"`
-	Ratio              float64 `json:"ratio"`
-	Currency           string  `json:"currency"`
+	Rules              []PriceRule `gorm:"-" json:"rules,omitempty"`
+	InputPrice         Money       `json:"input_price"`
+	OutputPrice        Money       `json:"output_price"`
+	CachedInputPrice   Money       `json:"cached_input_price"`
+	CacheCreationPrice Money       `json:"cache_creation_price"`
+	Ratio              float64     `json:"ratio"`
+	Currency           string      `json:"currency"`
 }
 
 // BillingDetail 计费明细（消费记录，来自 billing_records）
 type BillingDetail struct {
+	BillingBreakdown
 	ID                  int64         `json:"id"`
 	RequestID           string        `json:"request_id"`
 	Model               string        `json:"model"`
@@ -62,6 +64,12 @@ type BillingDetail struct {
 
 // LogDetail 日志详情视图（内嵌列表视图 + 详情字段 + 计费明细）
 type LogDetail struct {
+	AwaitingReconciliation       bool    `json:"awaiting_reconciliation,omitempty"`
+	RequestedMode                *string `json:"requested_mode,omitempty"`
+	ReportedMode                 *string `json:"reported_mode,omitempty"`
+	CacheWriteShortTokens        *int64  `json:"cache_write_short_tokens,omitempty"`
+	CacheWriteLongTokens         *int64  `json:"cache_write_long_tokens,omitempty"`
+	CacheWriteUnclassifiedTokens *int64  `json:"cache_write_unclassified_tokens,omitempty"`
 	LogListItem
 	UpstreamModel       *string        `json:"upstream_model,omitempty"`
 	Provider            *string        `json:"provider,omitempty"`

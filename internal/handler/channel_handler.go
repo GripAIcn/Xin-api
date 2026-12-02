@@ -50,10 +50,21 @@ func NewChannelHandler(repo postgresql.ChannelRepo, rdb *redis.Client, ledgerID 
 	}
 }
 
+func validProviderProtocols(c *gin.Context, provider string, protocols []string) bool {
+	if provider == "openai_responses" && (len(protocols) != 1 || protocols[0] != "responses") {
+		response.AdminFailMsg(c, response.InvalidParams, "原生 Responses 渠道的入站协议请选用 responses")
+		return false
+	}
+	return true
+}
+
 // CreateChannel 添加上游渠道供应商
 func (h *ChannelHandler) CreateChannel(c *gin.Context) {
 	var req form.CreateChannelReq // 包含 Name, Provider, Protocol, BaseURL, APIKey, Weight 等
 	if !h.bindAndValidate(c, &req) {
+		return
+	}
+	if !validProviderProtocols(c, req.Provider, req.Protocol) {
 		return
 	}
 	if !h.ensureChannelNameAvailable(c, req.Name, 0) {
@@ -122,6 +133,9 @@ func (h *ChannelHandler) UpdateChannel(c *gin.Context) {
 
 	var req form.UpdateChannelReq
 	if !h.bindAndValidate(c, &req) {
+		return
+	}
+	if !validProviderProtocols(c, req.Provider, req.Protocol) {
 		return
 	}
 	if !h.ensureChannelNameAvailable(c, req.Name, id) {
