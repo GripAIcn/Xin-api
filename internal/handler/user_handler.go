@@ -320,6 +320,26 @@ func (h *UserHandler) AdminResetPassword(c *gin.Context) {
 	response.AdminSuccess[any](c, nil)
 }
 
+// RechargeStatus 按用户和操作号查询充值是否已入账。
+func (h *UserHandler) RechargeStatus(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	operation := strings.ToLower(c.Param("operation"))
+	if err != nil || id <= 0 || h.validate.Var(operation, "len=32,hexadecimal") != nil {
+		response.AdminFail(c, response.InvalidParams)
+		return
+	}
+	status, err := h.userRepo.RechargeStatus(c.Request.Context(), id, operation)
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		response.AdminFail(c, response.NotFound)
+	case err != nil:
+		response.AdminFail(c, response.InternalError)
+	default:
+		c.Header("Cache-Control", "no-store")
+		response.AdminSuccess(c, status)
+	}
+}
+
 // RechargeBalance 管理员为用户充值（仅增加余额）
 func (h *UserHandler) RechargeBalance(c *gin.Context) {
 	// 入口即生成充值审计日志所需的请求 ID、开始时间与客户端 IP

@@ -290,25 +290,6 @@ func (h *ChatHandler) getChannelsWithCache(ctx context.Context, modelName string
 	return channels, nil
 }
 
-// getUpstreamModelWithCache 解析渠道登记的「对外名 → 上游名」映射（带缓存）
-// 未登记映射时返回空串（表示透传对外名）
-func (h *ChatHandler) getUpstreamModelWithCache(ctx context.Context, channelID int64, modelName string) string {
-	cacheKey := fmt.Sprintf("xin:modelmap:%d:%s", channelID, modelName)
-
-	if cached, err := h.redis.Get(ctx, cacheKey).Result(); err == nil {
-		return cached
-	}
-
-	upstream, err := h.channelRepo.GetUpstreamModel(ctx, channelID, modelName)
-	if err != nil {
-		logger.Error(ctx, "get upstream model mapping failed: %v", err)
-		return ""
-	}
-
-	h.redis.Set(ctx, cacheKey, upstream, h.cacheExpire)
-	return upstream
-}
-
 // HandleDataPlane 数据面 OpenAI Chat 兼容入口
 func (h *ChatHandler) HandleDataPlane(c *gin.Context) {
 	h.handle(c, inbound.ProtocolChat, inbound.NormalizeOptions{})
@@ -463,9 +444,9 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	// 4. 选路（priority 优先，同级加权轮询）+ 跨渠道重试
 	// 客户端协议级请求头（如 anthropic-beta）：仅在原样透传入站请求体时带给上游
 	clientHeaders := collectClientProtocolHeaders(c.Request.Header)
-	excluded := make([]int64, 0, 2)
 	retryChannels := make([]int64, 0, 2)
 	var (
+		priceErr      error
 		route         *routing.RouteResult
 		selected      *model.Channel
 		adpt          adapter.ProviderAdapter
@@ -483,7 +464,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			Model:             modelName,
 			Protocol:          codec.Name(),
 			Channels:          channels,
-			ExcludeChannelIDs: excluded,
+			ExcludeChannelIDs: retryChannels,
 		})
 		if err != nil {
 			proxyErr = err
@@ -491,12 +472,31 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		}
 		selected = route.Channel
 
-		// 重试预算取自首个命中渠道的 max_retries（含首次请求）
-		if maxAttempts == 0 {
-			maxAttempts = selected.MaxRetries + 1
-			if maxAttempts < 1 {
-				maxAttempts = 1
+		// 候选渠道可能来自旧缓存。对本次转发使用的上游、凭证、单价和倍率取同一份配置。
+		var snapshot *model.ModelRoute
+		snapshot, priceErr = h.channelRepo.ResolveModelRoute(ctx, selected.ID, modelName)
+		if priceErr == nil {
+			selected = &snapshot.Channel
+			if !routing.SupportsProtocol(*selected, codec.Name()) {
+				priceErr = errors.New("channel no longer supports the requested protocol")
 			}
+		}
+		if attempt == 1 {
+			maxAttempts = max(1, selected.MaxRetries+1)
+		}
+		if priceErr == nil {
+			price, upstreamModel = snapshot.Price, snapshot.UpstreamModel
+			exchangeRate, priceErr = h.settlementRate(ctx, price, user.Currency)
+		}
+		if priceErr != nil {
+			if ctx.Err() != nil || attempt >= maxAttempts {
+				break
+			}
+			retryChannels = append(retryChannels, selected.ID)
+			continue
+		}
+		if price == nil {
+			logger.Warn(ctx, "no price plan bound (channel=%d model=%s)", selected.ID, modelName)
 		}
 
 		// 5. 按渠道 provider 选择出站适配器
@@ -508,9 +508,6 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			h.abortLocalError(c, codec, response.ServiceUnavailable)
 			return
 		}
-
-		// 6. 解析上游模型映射（命中则改写为上游名，未命中透传对外名）
-		upstreamModel = h.getUpstreamModelWithCache(ctx, selected.ID, modelName)
 
 		// 7. 由适配器构造上游请求（含协议转换与鉴权头）
 		// 入站与上游协议同构时原样透传，避免归一化丢失 cache_control 等协议字段
@@ -525,18 +522,6 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 				model.LogTypeError, model.ErrorStageLocal, "invalid_request", err.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
 			h.abortLocalError(c, codec, response.InvalidParams)
 			return
-		}
-
-		// 先确定本次尝试的价格，跨渠道重试时使用新渠道的快照。
-		price, exchangeRate, err = h.resolveCharge(ctx, selected.ID, modelName, user.Currency)
-		if err != nil {
-			h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
-				model.LogTypeError, model.ErrorStageLocal, "price_unavailable", err.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
-			h.abortLocalError(c, codec, response.ServiceUnavailable)
-			return
-		}
-		if price == nil {
-			logger.Warn(ctx, "no price plan bound (channel=%d model=%s)", selected.ID, modelName)
 		}
 
 		// 8. 转发并按需把响应转换回 OpenAI 格式，再由 codec 编码为入站协议格式（model 回写为对外名）
@@ -561,7 +546,13 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 
 		// 记录失败渠道并排除后重新选路
 		retryChannels = append(retryChannels, selected.ID)
-		excluded = append(excluded, selected.ID)
+	}
+
+	if priceErr != nil {
+		h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
+			model.LogTypeError, model.ErrorStageLocal, "price_unavailable", priceErr.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
+		h.abortLocalError(c, codec, response.ServiceUnavailable)
+		return
 	}
 
 	// 9. 选路失败（无可用渠道）：可能发生在首次或重试时全部渠道被排除
@@ -728,21 +719,24 @@ func chargeCurrency(price *model.PriceSnapshot, userCurrency string) string {
 	return model.CurrencyUSD
 }
 
-// resolveCharge 先取得本次尝试的单价和结算汇率，上游产生用量后即可直接记录结算快照。
-func (h *ChatHandler) resolveCharge(ctx context.Context, channelID int64, modelName, userCurrency string) (*model.PriceSnapshot, *model.Money, error) {
-	price, err := h.logRepo.ResolvePrice(ctx, channelID, modelName)
+// settlementRate 在转发前固定本次扣款汇率；所有单价为零时，无需换汇。
+func (h *ChatHandler) settlementRate(ctx context.Context, price *model.PriceSnapshot, userCurrency string) (*model.Money, error) {
 	currency := chargeCurrency(price, userCurrency)
-	if err != nil || price == nil || strings.EqualFold(currency, model.CurrencyCNY) {
-		return price, nil, err
+	if price == nil || strings.EqualFold(currency, model.CurrencyCNY) ||
+		(price.InputPrice.IsZero() && price.OutputPrice.IsZero() && price.CachedInputPrice.IsZero() && price.CacheCreationPrice.IsZero()) {
+		return nil, nil
+	}
+	if h.exchangeRateRepo == nil {
+		return nil, errors.New("settlement rate repository is unavailable")
 	}
 	rate, err := h.exchangeRateRepo.Get(ctx, currency, model.CurrencyCNY)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if rate == nil || !rate.Rate.IsPositive() {
-		return nil, nil, fmt.Errorf("missing %s to CNY settlement rate", currency)
+		return nil, fmt.Errorf("missing %s to CNY settlement rate", currency)
 	}
-	return price, &rate.Rate, nil
+	return &rate.Rate, nil
 }
 
 // settleUsage 保存实际用量及费用快照，包含失败流在中断前产生的用量。

@@ -31,3 +31,8 @@ export function resetUserPassword(id: number, data: AdminResetPasswordRequest) {
 export function rechargeBalance(id: number, data: RechargeBalanceRequest) {
   return apiClient.post(`/v1/users/${id}/recharge`, data).then(res => handleApiResponse<User>(res))
 }
+
+export function fetchRechargeStatus(id: number, operation: string) {
+  return apiClient.get(`/v1/users/${id}/recharges/${operation}`)
+    .then(res => handleApiResponse<{ posted: boolean; amount?: number; balance: number }>(res))
+}

@@ -2,6 +2,13 @@ package model
 
 import "time"
 
+// RechargeStatus 同一次读取中该操作的入账状态及账户余额。
+type RechargeStatus struct {
+	Posted  bool   `json:"posted"`
+	Amount  *Money `json:"amount,omitempty"`
+	Balance Money  `json:"balance"`
+}
+
 // 账单流水来源枚举，对应 BillingLogItem.Source
 const (
 	BillingSourceConsumption = "consumption" // 消费（出账，取自 billing_records）

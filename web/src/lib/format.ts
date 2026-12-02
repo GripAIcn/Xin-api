@@ -1,6 +1,9 @@
 export function formatDate(date?: string): string {
   if (!date) return '-'
-  return date.slice(0, 19).replace('T', ' ')
+  const local = new Date(date)
+  if (!Number.isFinite(local.getTime())) return '-'
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())} ${pad(local.getHours())}:${pad(local.getMinutes())}:${pad(local.getSeconds())}`
 }
 
 export function formatTime(ms: number): string {

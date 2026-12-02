@@ -32,10 +32,22 @@ type UserRepo interface {
 	UpdateStatus(ctx context.Context, id uint, status string) error
 	// RechargeBalance 同一事务写入充值流水并增加余额，重复操作返回当前用户。
 	RechargeBalance(ctx context.Context, id int64, recharge Recharge) (*model.User, error)
+	RechargeStatus(ctx context.Context, id int64, operationID string) (*model.RechargeStatus, error)
 }
 
 type userRepo struct {
 	db *gorm.DB
+}
+
+func (r *userRepo) RechargeStatus(ctx context.Context, id int64, operationID string) (*model.RechargeStatus, error) {
+	var status model.RechargeStatus
+	err := r.db.WithContext(ctx).Model(&model.User{}).
+		Select(`users.balance, (SELECT total_cost FROM request_logs
+			WHERE user_id = users.id AND recharge_operation_id = ? AND log_type = ? AND status = ?) AS amount`,
+			operationID, model.LogTypeRecharge, model.LogStatusSuccess).
+		Where("users.id = ?", id).Take(&status).Error
+	status.Posted = status.Amount != nil
+	return &status, err
 }
 
 // NewUserRepo 创建用户仓储
@@ -134,7 +146,6 @@ var ErrRechargeConflict = errors.New("recharge operation already used with diffe
 func (r *userRepo) RechargeBalance(ctx context.Context, id int64, recharge Recharge) (*model.User, error) {
 	var user model.User
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		now := time.Now()
 		entry := model.RequestLog{
 			RequestID:           recharge.RequestID,
 			RechargeOperationID: recharge.OperationID,
@@ -146,7 +157,6 @@ func (r *userRepo) RechargeBalance(ctx context.Context, id int64, recharge Recha
 			Currency:            model.CurrencyCNY,
 			ClientIP:            recharge.ClientIP,
 			StartedAt:           &recharge.StartedAt,
-			CompletedAt:         &now,
 		}
 		insert := tx.Select("RequestID", "RechargeOperationID", "UserID", "Model", "LogType", "Status",
 			"UsageSource", "TotalCost", "Currency", "ClientIP", "StartedAt", "CompletedAt", "CreatedAt")
@@ -179,7 +189,10 @@ func (r *userRepo) RechargeBalance(ctx context.Context, id int64, recharge Recha
 		if updated.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		return nil
+		// The idempotency claim can wait on another debit's balance lock. Date the
+		// committed credit after its balance update, using the ledger's clock.
+		postedAt := gorm.Expr("statement_timestamp()")
+		return tx.Model(&entry).Updates(map[string]any{"created_at": postedAt, "completed_at": postedAt}).Error
 	})
 	if err != nil {
 		return nil, err

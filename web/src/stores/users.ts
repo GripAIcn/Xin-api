@@ -6,6 +6,7 @@ import type {
   AdminResetPasswordRequest,
 } from '@/types/api'
 import * as usersApi from '@/api/modules/users'
+import { ApiError } from '@/lib/api-client'
 import { useAuthStore } from '@/stores/auth'
 
 interface PendingRecharge {
@@ -15,36 +16,47 @@ interface PendingRecharge {
   createdAt?: number
 }
 
+// 对齐后端 decimal.Round(8) 的十进制入账精度。
+const rechargePrecision = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 8 })
+
 function rechargeScope(id: number) {
   return ['recharge', useAuthStore.getState().username, id]
 }
 
-export function pendingRecharges(id: number): PendingRecharge[] {
-  const prefix = JSON.stringify(rechargeScope(id)).slice(0, -1) + ','
+function readPending(storage: Storage, id: number): PendingRecharge[] {
+  const scope = rechargeScope(id)
+  const prefix = JSON.stringify(scope).slice(0, -1) + ','
   const pending: PendingRecharge[] = []
-  for (let i = 0; i < sessionStorage.length; i++) {
-    const storageKey = sessionStorage.key(i)
-    if (!storageKey?.startsWith(prefix)) continue
+  for (let i = storage.length - 1; i >= 0; i--) {
+    const key = storage.key(i)
+    if (!key?.startsWith(prefix)) continue
     let parts: unknown
     try {
-      parts = JSON.parse(storageKey)
+      parts = JSON.parse(key)
     } catch {
       continue
     }
     if (!Array.isArray(parts) || (parts.length !== 4 && parts.length !== 6)) continue
-    // 旧版单号以金额作为最后一段，新版追加时间和单号以区分同额充值。
     const [, , , amount, timestamp, storedID] = parts
-    const operationID = sessionStorage.getItem(storageKey)
+    const operationID = storage.getItem(key)
     if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) continue
     if (!operationID || !/^[a-f0-9]{32}$/i.test(operationID)) continue
     if (parts.length === 6 && storedID !== operationID) continue
-    const createdAt =
-      typeof timestamp === 'number' && Number.isFinite(new Date(timestamp).getTime())
-        ? timestamp
-        : undefined
-    pending.push({ amount, operationID, storageKey, createdAt })
+    const createdAt = typeof timestamp === 'number' && Number.isFinite(new Date(timestamp).getTime())
+      ? timestamp : undefined
+    pending.push({ amount, operationID, createdAt, storageKey: key })
   }
-  return pending.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+  return pending
+}
+
+export function pendingRecharges(id: number): PendingRecharge[] {
+  // 迁移仍可访问的旧标签页单号。用操作号区分不同标签页留下的同额单。
+  for (const old of readPending(sessionStorage, id)) {
+    const key = JSON.stringify([...rechargeScope(id), old.amount, old.createdAt ?? null, old.operationID])
+    localStorage.setItem(key, old.operationID)
+    sessionStorage.removeItem(old.storageKey)
+  }
+  return readPending(localStorage, id).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
 }
 
 interface UsersState {
@@ -54,6 +66,7 @@ interface UsersState {
   create: (data: CreateUserRequest) => Promise<void>
   updateStatus: (id: number, data: UpdateUserStatusRequest) => Promise<void>
   resetPassword: (id: number, data: AdminResetPasswordRequest) => Promise<void>
+  checkRecharge: (id: number, operationID: string) => Promise<boolean>
   recharge: (id: number, amount: number, retryOperationID?: string) => Promise<void>
 }
 
@@ -86,6 +99,21 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
     await usersApi.resetUserPassword(id, data)
   },
 
+  checkRecharge: async (id, operationID) => {
+    const pending = pendingRecharges(id).find((item) => item.operationID === operationID)
+    const status = await usersApi.fetchRechargeStatus(id, operationID)
+    if (status.posted && pending) {
+      if (status.amount !== Number(rechargePrecision.format(pending.amount))) {
+        throw new Error('该单号的实际入账金额与待确认金额不同，请核对充值记录')
+      }
+      localStorage.removeItem(pending.storageKey)
+    }
+    set((state) => ({
+      users: state.users.map((user) => user.id === id ? { ...user, balance: status.balance } : user),
+    }))
+    return status.posted
+  },
+
   recharge: async (id, amount, retryOperationID) => {
     let operationID: string
     let storageKey: string
@@ -98,10 +126,22 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
       const bytes = crypto.getRandomValues(new Uint8Array(16))
       operationID = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
       storageKey = JSON.stringify([...rechargeScope(id), amount, Date.now(), operationID])
-      sessionStorage.setItem(storageKey, operationID)
+      localStorage.setItem(storageKey, operationID)
     }
-    const updated = await usersApi.rechargeBalance(id, { amount, operation_id: operationID })
-    if (sessionStorage.getItem(storageKey) === operationID) sessionStorage.removeItem(storageKey)
+    let updated: User
+    try {
+      updated = await usersApi.rechargeBalance(id, { amount, operation_id: operationID })
+    } catch (error) {
+      // 一笔新操作被明确拒绝可以移除。拒绝本次重试不能证明先前请求未入账。
+      if (!retryOperationID && error instanceof ApiError &&
+          [40001, 40101, 40301, 40302, 40402, 40901].includes(error.code ?? 0)) {
+        localStorage.removeItem(storageKey)
+      } else if (await get().checkRecharge(id, operationID).catch(() => false)) {
+        return
+      }
+      throw error
+    }
+    localStorage.removeItem(storageKey)
     set((state) => ({ users: state.users.map((user) => (user.id === id ? updated : user)) }))
   },
 }))

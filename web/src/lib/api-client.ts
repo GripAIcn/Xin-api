@@ -9,8 +9,42 @@ const apiClient = axios.create({
   headers: { 'Content-Type': 'application/json' },
 })
 
+// 身份变化时重载整页，使所有页面、弹窗和数据 store 一起重新初始化。
+let getTabToken: (() => string | null) | undefined
+let reloading = false
+export function watchSession(getToken: () => string | null) {
+  getTabToken = getToken
+  const onStorage = (event: StorageEvent) => {
+    if (event.storageArea === localStorage && (event.key === 'token' || event.key === null)) {
+      checkSession()
+    }
+  }
+  window.addEventListener('storage', onStorage)
+  checkSession()
+  return () => {
+    window.removeEventListener('storage', onStorage)
+    getTabToken = undefined
+    reloading = false
+  }
+}
+
+function checkSession(): boolean {
+  if (reloading) return false
+  if (!getTabToken || getTabToken() === localStorage.getItem('token')) return true
+  reloading = true
+  window.location.reload()
+  return false
+}
+
+export class ApiError extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message)
+  }
+}
+
 apiClient.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token')
+  if (!checkSession()) throw new Error('登录账号已切换')
+  const token = getTabToken ? getTabToken() : localStorage.getItem('token')
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
@@ -36,18 +70,21 @@ async function handleUnauthorized(config: InternalAxiosRequestConfig | undefined
 
 apiClient.interceptors.response.use(
   async (response: AxiosResponse<AdminResponse<unknown>>) => {
+    if (!checkSession()) throw new Error('登录账号已切换')
     const data = response.data
     if (data.code !== undefined && data.code !== 20000) {
       if (data.code === 40101) await handleUnauthorized(response.config)
-      throw new Error(data.message || 'Request failed')
+      throw new ApiError(data.message || 'Request failed', data.code)
     }
     return response
   },
   async (error: AxiosError<AdminResponse<unknown>>) => {
+    if (!checkSession()) throw new Error('登录账号已切换')
     if (error.response?.status === 401 || error.response?.data?.code === 40101) {
       await handleUnauthorized(error.config)
     }
-    throw new Error(error.response?.data?.message || error.message || 'Network error')
+    throw new ApiError(error.response?.data?.message || error.message || 'Network error',
+      error.response?.data?.code)
   },
 )
 

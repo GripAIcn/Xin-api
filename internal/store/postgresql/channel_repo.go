@@ -34,8 +34,8 @@ type ChannelRepo interface {
 	GetModelByID(ctx context.Context, id int64) (*model.Model, error)
 	// GetModelByName 按 (channel_id, name) 查询渠道模型记录（软删记录不返回），用于判重
 	GetModelByName(ctx context.Context, channelID int64, name string) (*model.Model, error)
-	// GetUpstreamModel 按 (channel_id, name) 取该渠道登记的实际上游模型名；未登记或非 active 返回空串
-	GetUpstreamModel(ctx context.Context, channelID int64, name string) (string, error)
+	// ResolveModelRoute 在同一快照中读取可用渠道、模型映射、单价及倍率。
+	ResolveModelRoute(ctx context.Context, channelID int64, name string) (*model.ModelRoute, error)
 	// CreateModel 为渠道新增模型（渠道 × 模型）
 	CreateModel(ctx context.Context, m *model.Model) error
 	// CreateModelWithBinding 为渠道新增模型，并在同一事务内维护价格方案绑定
@@ -253,19 +253,46 @@ func (r *channelRepo) GetModelByName(ctx context.Context, channelID int64, name 
 	return &m, nil
 }
 
-// GetUpstreamModel 按 (channel_id, name) 取上游真实模型名（仅未软删且 active），未登记返回空串
-func (r *channelRepo) GetUpstreamModel(ctx context.Context, channelID int64, name string) (string, error) {
-	m, err := gorm.G[model.Model](r.db).
-		Select("upstream_model").
-		Where("channel_id = ? AND name = ? AND status = ?", channelID, name, model.ModelStatusActive).
-		First(ctx)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", nil
-		}
-		return "", err
+// ResolveModelRoute 重新验证路由缓存选出的渠道，并使用同一条 SQL 的 MVCC 快照读取本次转发配置。
+// 当前渠道有绑定时尊重该绑定；未绑定时可借用完全同名模型的启用价格，倍率始终取当前模型。
+func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, name string) (*model.ModelRoute, error) {
+	var row struct {
+		model.Channel
+		model.PriceSnapshot
+		UpstreamModel string
+		PriceStatus   *string
 	}
-	return m.UpstreamModel, nil
+	result := r.db.WithContext(ctx).Raw(`
+		SELECT ch.*, routed.upstream_model, candidate.status AS price_status,
+		       candidate.input_price, candidate.output_price, candidate.cached_input_price, candidate.cache_creation_price,
+		       candidate.currency, CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
+		FROM models routed
+		JOIN channels ch ON ch.id = routed.channel_id AND ch.deleted_at IS NULL AND ch.status = 'active'
+		LEFT JOIN LATERAL (
+			SELECT p.*
+			FROM models m
+			JOIN model_price_bindings b ON b.model_id = m.id AND b.deleted_at IS NULL
+			JOIN model_prices p ON p.id = b.model_price_id
+			WHERE m.name = routed.name AND m.deleted_at IS NULL
+			ORDER BY (m.id = routed.id) DESC, (p.status = 'active') DESC, b.id DESC
+			LIMIT 1
+		) candidate ON true
+		WHERE routed.channel_id = ? AND routed.name = ? AND routed.status = 'active' AND routed.deleted_at IS NULL`,
+		channelID, name).Scan(&row)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	route := &model.ModelRoute{Channel: row.Channel, UpstreamModel: row.UpstreamModel}
+	if row.PriceStatus != nil {
+		if *row.PriceStatus != model.ModelPriceStatusActive {
+			return nil, errors.New("bound price plan is disabled")
+		}
+		route.Price = &row.PriceSnapshot
+	}
+	return route, nil
 }
 
 // CreateModel 为渠道新增模型

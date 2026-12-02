@@ -35,3 +35,10 @@ type Model struct {
 	UpdatedAt          time.Time      `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
 	DeletedAt          gorm.DeletedAt `gorm:"column:deleted_at;index:idx_models_deleted_at" json:"-"`
 }
+
+// ModelRoute 是一次转发使用的渠道、上游模型名和价格快照；Price 为空表示该模型未绑定价格。
+type ModelRoute struct {
+	Channel       Channel
+	UpstreamModel string
+	Price         *PriceSnapshot
+}

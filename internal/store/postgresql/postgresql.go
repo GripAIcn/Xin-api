@@ -144,6 +144,7 @@ func NewPostgres(usdCNYRate float64, adminInitPassword string) *gorm.DB {
 		&model.RequestPayload{},
 		&model.BillingRecord{},
 		&model.PendingSettlement{},
+		&model.SettlementLedger{},
 		&model.ChannelMetric{},
 		&model.AuditLog{},
 		&model.ExchangeRate{},

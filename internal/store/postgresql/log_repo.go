@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -30,18 +29,16 @@ type LogRepo interface {
 	ListBilling(ctx context.Context, q form.BillingLogQuery, scopeUserID *int64) (*response.PageData[model.BillingLogItem], error)
 	// GetByID 查询日志详情（含渠道名/用户名与计费明细）；未找到返回 (nil, nil)
 	GetByID(ctx context.Context, id int64) (*model.LogDetail, error)
-	// ResolvePrice 按「渠道 × 对外模型名」解析计价单价快照；未命中返回 (nil, nil)
-	ResolvePrice(ctx context.Context, channelID int64, externalModel string) (*model.PriceSnapshot, error)
 }
 
 type logRepo struct {
 	db     *gorm.DB
-	backup *settlementBackup
+	backup *SettlementBackup
 }
 
 // NewLogRepo 创建日志仓储
-func NewLogRepo(db *gorm.DB, rdb *redis.Client) LogRepo {
-	return &logRepo{db: db, backup: newSettlementBackup(rdb)}
+func NewLogRepo(db *gorm.DB, backup *SettlementBackup) LogRepo {
+	return &logRepo{db: db, backup: backup}
 }
 
 func (r *logRepo) Create(ctx context.Context, log *model.RequestLog) error {
@@ -366,43 +363,7 @@ func (r *logRepo) GetByID(ctx context.Context, id int64) (*model.LogDetail, erro
 	}
 	detail.Billing = toBillingDetail(&b)
 
-	// 历史快照兜底：早期记录写入时未命中价格方案（单价全为 0），
-	// 按当前绑定补全「单价」展示；成本与扣费保持记录原值，不做回溯结算。
-	if b.InputPrice.IsZero() && b.OutputPrice.IsZero() && b.CachedInputPrice.IsZero() && b.CacheCreationPrice.IsZero() {
-		var channelID int64
-		if b.ChannelID != nil {
-			channelID = *b.ChannelID
-		}
-		if p, err := r.ResolvePrice(ctx, channelID, b.Model); err == nil && p != nil {
-			detail.Billing.Price = *p
-		}
-	}
-
 	return detail, nil
-}
-
-// ResolvePrice 使用与路由相同的对外模型名精确匹配。优先使用当前渠道的绑定，
-// 缺失时沿用其他渠道同一逻辑模型最近的绑定，倍率始终取当前渠道。
-func (r *logRepo) ResolvePrice(ctx context.Context, channelID int64, externalModel string) (*model.PriceSnapshot, error) {
-	if externalModel == "" {
-		return nil, nil
-	}
-
-	var price model.PriceSnapshot
-	result := r.db.WithContext(ctx).Raw(`
-		SELECT p.input_price, p.output_price, p.cached_input_price, p.cache_creation_price, p.currency,
-		       CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
-		FROM models AS m
-		JOIN model_price_bindings AS b ON b.model_id = m.id AND b.deleted_at IS NULL
-		JOIN model_prices AS p ON p.id = b.model_price_id
-		LEFT JOIN models AS routed ON routed.channel_id = ? AND routed.name = m.name AND routed.deleted_at IS NULL
-		WHERE m.name = ? AND m.deleted_at IS NULL
-		ORDER BY CASE WHEN m.channel_id = ? THEN 0 ELSE 1 END, b.id DESC
-		LIMIT 1`, channelID, externalModel, channelID).Scan(&price)
-	if result.Error != nil || result.RowsAffected == 0 {
-		return nil, result.Error
-	}
-	return &price, nil
 }
 
 // toBillingDetail 将计费流水映射为对外计费明细视图

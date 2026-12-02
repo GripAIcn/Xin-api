@@ -18,10 +18,10 @@ import (
 // SetupRouter 统一注册控制面管理后台路由
 func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	breaker *service.CircuitBreaker, rdb *redis.Client,
-	metricAggregator *service.ChannelMetricAggregator) {
+	metricAggregator *service.ChannelMetricAggregator, backup *postgresql.SettlementBackup) {
 	// 1. 初始化 Handler（注入底层的 DB 仓库和配置）
 	userRepo := postgresql.NewUserRepo(db)
-	logRepo := postgresql.NewLogRepo(db, rdb)
+	logRepo := postgresql.NewLogRepo(db, backup)
 	userHandler := handler.NewUserHandler(userRepo, cfg.JWT, logRepo)
 	logHandler := handler.NewLogHandler(logRepo)
 	dashboardHandler := handler.NewDashboardHandler(postgresql.NewDashboardRepo(db))
@@ -69,6 +69,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 				adminUser.PUT("/:id/status", userHandler.UpdateUserStatus)            // 启用/禁用指定用户
 				adminUser.POST("/:id/reset-password", userHandler.AdminResetPassword) // 重置指定用户密码
 				adminUser.POST("/:id/recharge", userHandler.RechargeBalance)          // 为指定用户充值
+				adminUser.GET("/:id/recharges/:operation", userHandler.RechargeStatus)
 			}
 		}
 

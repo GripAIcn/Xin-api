@@ -190,7 +190,7 @@ function BillingDetailContent({ row }: { row: BillingLogItem }) {
           />
           <InfoItem label="余额变动" value={<BalanceChange row={row} />} />
           <InfoItem label="用户" value={userText(row)} />
-          <InfoItem label="创建时间" value={formatDate(row.created_at)} />
+          <InfoItem label="入账时间" value={formatDate(row.created_at)} />
         </InfoGrid>
       </Section>
 
@@ -419,7 +419,7 @@ export default function BillingView() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="min-w-[150px]">时间</TableHead>
+                <TableHead className="min-w-[150px]">入账时间</TableHead>
                 <TableHead className="w-[80px]">类型</TableHead>
                 <TableHead className="min-w-[150px]">金额</TableHead>
                 <TableHead className="w-[80px]">币种</TableHead>

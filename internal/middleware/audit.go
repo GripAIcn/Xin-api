@@ -9,6 +9,7 @@ import (
 
 	"Xin-api/internal/model"
 	"Xin-api/internal/store/postgresql"
+	"Xin-api/pkg/response"
 )
 
 // auditActions 控制面变更接口到审计动作名的映射
@@ -73,7 +74,7 @@ func AuditLog(repo postgresql.LogRepo) gin.HandlerFunc {
 			Action: action,
 			Result: model.AuditResultSuccess,
 		}
-		if c.Writer.Status() >= http.StatusBadRequest {
+		if c.Writer.Status() >= http.StatusBadRequest || response.AdminFailed(c) {
 			audit.Result = model.AuditResultFailure
 		}
 		if userID, ok := contextUserID(c); ok {

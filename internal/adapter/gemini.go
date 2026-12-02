@@ -159,13 +159,13 @@ func (a *geminiAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiKey 
 		return nil, fmt.Errorf("gemini: marshal upstream body failed: %w", err)
 	}
 
-	endpoint := "/v1beta/models/" + model + ":generateContent"
+	action := ":generateContent"
 	if req.Stream {
-		endpoint += "?alt=sse"
+		action = ":streamGenerateContent?alt=sse"
 	}
 	return &UpstreamRequest{
 		Method:   http.MethodPost,
-		Endpoint: endpoint,
+		Endpoint: "/v1beta/models/" + model + action,
 		Body:     newBody,
 		Headers:  map[string]string{"x-goog-api-key": apiKey},
 	}, nil
@@ -230,47 +230,38 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 	if e := resp.Error; e != nil {
 		return nil, newStreamError(e.Code, e.Status, e.Message)
 	}
-	if len(resp.Candidates) == 0 {
+	hasUsage := resp.UsageMetadata != (geminiUsageMetadata{})
+	if len(resp.Candidates) == 0 && !hasUsage {
 		return nil, nil
 	}
-
-	candidate := resp.Candidates[0]
 	if a.chunkID == "" {
 		a.chunkID = newChatCompletionID()
 	}
-
-	delta := map[string]any{"content": candidate.Text()}
-	if calls := a.streamToolCalls(candidate.Content.Parts); len(calls) > 0 {
-		delta["tool_calls"] = calls
-		a.hasToolCall = true
-	}
-
-	// finish_reason 缺省时为 null；出现过函数调用时按 OpenAI 语义返回 tool_calls
-	var finishReason any
-	if candidate.FinishReason != "" {
-		if a.hasToolCall {
-			finishReason = "tool_calls"
-		} else {
-			finishReason = mapGeminiFinishReason(candidate.FinishReason)
-		}
-	}
-
 	out := map[string]any{
-		"id":      a.chunkID,
-		"object":  "chat.completion.chunk",
-		"created": time.Now().Unix(),
-		"model":   externalModel,
-		"choices": []map[string]any{
-			{
-				"index":         0,
-				"delta":         delta,
-				"finish_reason": finishReason,
-			},
-		},
+		"id": a.chunkID, "object": "chat.completion.chunk", "created": time.Now().Unix(),
+		"model": externalModel, "choices": []any{},
 	}
-	// usageMetadata 通常只出现在流末尾（累计值），有值时随块下发供计费采集
-	if u := resp.UsageMetadata; u.PromptTokenCount > 0 || u.CandidatesTokenCount > 0 || u.TotalTokenCount > 0 {
-		out["usage"] = geminiUsage(u)
+	finished := false
+	if len(resp.Candidates) > 0 {
+		candidate := resp.Candidates[0]
+		delta := map[string]any{"content": candidate.Text()}
+		if calls := a.streamToolCalls(candidate.Content.Parts); len(calls) > 0 {
+			delta["tool_calls"] = calls
+			a.hasToolCall = true
+		}
+		var finishReason any
+		finished = candidate.FinishReason != ""
+		if finished {
+			if a.hasToolCall {
+				finishReason = "tool_calls"
+			} else {
+				finishReason = mapGeminiFinishReason(candidate.FinishReason)
+			}
+		}
+		out["choices"] = []map[string]any{{"index": 0, "delta": delta, "finish_reason": finishReason}}
+	}
+	if hasUsage {
+		out["usage"] = geminiUsage(resp.UsageMetadata)
 	}
 
 	data, err := jsonx.Marshal(out)
@@ -279,7 +270,7 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 	}
 	result := openaiSSE(data)
 	// 含 finishReason 时追加结束标记
-	if candidate.FinishReason != "" {
+	if finished {
 		result = append(result, "data: [DONE]\n\n"...)
 	}
 	return result, nil
@@ -344,6 +335,7 @@ func (c *geminiCandidate) Text() string {
 type geminiUsageMetadata struct {
 	PromptTokenCount        int `json:"promptTokenCount"`
 	CandidatesTokenCount    int `json:"candidatesTokenCount"`
+	ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
 	TotalTokenCount         int `json:"totalTokenCount"`
 	CachedContentTokenCount int `json:"cachedContentTokenCount"`
 }
@@ -353,11 +345,14 @@ type geminiUsageMetadata struct {
 func geminiUsage(m geminiUsageMetadata) map[string]any {
 	usage := map[string]any{
 		"prompt_tokens":     m.PromptTokenCount,
-		"completion_tokens": m.CandidatesTokenCount,
+		"completion_tokens": m.CandidatesTokenCount + m.ThoughtsTokenCount,
 		"total_tokens":      m.TotalTokenCount,
 	}
 	if m.CachedContentTokenCount > 0 {
 		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": m.CachedContentTokenCount}
+	}
+	if m.ThoughtsTokenCount > 0 {
+		usage["completion_tokens_details"] = map[string]int{"reasoning_tokens": m.ThoughtsTokenCount}
 	}
 	return usage
 }

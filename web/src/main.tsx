@@ -5,6 +5,10 @@ import App from './App'
 import { ThemeProvider } from './components/theme-provider'
 import { router } from './router'
 import './assets/main.css'
+import { watchSession } from './lib/api-client'
+import { useAuthStore } from './stores/auth'
+
+watchSession(() => useAuthStore.getState().token)
 
 const container = document.getElementById('root')!
 const app = (

@@ -33,7 +33,20 @@ func NewChannelMetricRepo(db *gorm.DB) ChannelMetricRepo {
 
 // aggregateRangeSQL 从 request_logs 按 60 秒窗口聚合，幂等覆盖写入 channel_metrics。
 // 只写非生成列；error_count / timeout_count 拆分保证 CHECK (request_count = success + error + timeout)。
-const aggregateRangeSQL = `INSERT INTO channel_metrics (
+const aggregateRangeSQL = `WITH requested AS (
+	SELECT ?::timestamptz AS start_at, ?::timestamptz AS end_at
+), late_minutes AS (
+	SELECT DISTINCT date_trunc('minute', l.created_at) AS start_at
+	FROM requested w
+	JOIN billing_records b ON b.created_at >= w.start_at AND b.created_at < w.end_at
+	JOIN request_logs l ON l.request_id = b.request_id
+	WHERE l.channel_id IS NOT NULL AND l.created_at < w.start_at
+), windows AS (
+	SELECT start_at, end_at FROM requested
+	UNION ALL
+	SELECT start_at, start_at + interval '1 minute' FROM late_minutes
+)
+INSERT INTO channel_metrics (
 	channel_id, model, window_start, window_size,
 	request_count, success_count, error_count, timeout_count,
 	total_input_tokens, total_output_tokens,
@@ -78,10 +91,9 @@ FROM (
 		l.generation_ms,
 		` + requestCostCNY + ` AS cost_cny
 	` + requestCostFrom + `
+	JOIN windows w ON l.created_at >= w.start_at AND l.created_at < w.end_at
 	WHERE l.channel_id IS NOT NULL
 	  AND l.log_type IN ('consumption', 'error')
-	  AND l.created_at >= ?
-	  AND l.created_at < ?
 ) l
 GROUP BY l.channel_id, l.model, l.window_start
 ON CONFLICT (channel_id, model, window_start) DO UPDATE SET
@@ -108,11 +120,18 @@ func (r *channelMetricRepo) AggregateRange(ctx context.Context, start, end time.
 	if !start.Before(end) {
 		return 0, nil
 	}
-	res := r.db.WithContext(ctx).Exec(aggregateRangeSQL, start, end)
-	if res.Error != nil {
-		return 0, res.Error
-	}
-	return res.RowsAffected, nil
+	var rows int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Backfills and incremental runs from multiple gateways can touch the same
+		// historical minute. Take a fresh snapshot after the previous writer commits.
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext('xin:channel_metrics'))").Error; err != nil {
+			return err
+		}
+		res := tx.Exec(aggregateRangeSQL, start, end)
+		rows = res.RowsAffected
+		return res.Error
+	})
+	return rows, err
 }
 
 func (r *channelMetricRepo) Summarize(ctx context.Context, q form.ChannelMetricQuery) ([]model.ChannelMetricSummary, error) {

@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -29,9 +30,7 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 	if snapshot.Log.CreatedAt.IsZero() {
 		snapshot.Log.CreatedAt = now
 	}
-	if snapshot.Billing.CreatedAt.IsZero() {
-		snapshot.Billing.CreatedAt = snapshot.Log.CreatedAt
-	}
+	normalizeSettlementDiagnostics(&snapshot.Log)
 	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
@@ -43,7 +42,7 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 
 	settled, err := r.applySettlement(ctx, job.RequestID, clause.Locking{Strength: "UPDATE"})
 	if err != nil {
-		return fmt.Errorf("settlement queued for retry: %w", err)
+		return fmt.Errorf("apply queued settlement: %w", err)
 	}
 	if settled == nil {
 		// 恢复任务可能刚好在前台入队后完成扣款并删除了任务。
@@ -73,8 +72,48 @@ func readSettled(tx *gorm.DB, snapshot *settlementSnapshot) error {
 	return nil
 }
 
+// These labels come from the upstream response or local node configuration.
+// Historical queued snapshots pass through the same normalization during replay.
+func normalizeSettlementDiagnostics(entry *model.RequestLog) {
+	entry.UpstreamReqID = diagnosticText(entry.UpstreamReqID, 128)
+	entry.FinishReason = diagnosticText(entry.FinishReason, 64)
+	entry.GatewayNode = diagnosticText(entry.GatewayNode, 128)
+	entry.ErrorType = diagnosticText(entry.ErrorType, 64)
+	entry.ErrorCode = diagnosticText(entry.ErrorCode, 64)
+	entry.ErrorMessage = diagnosticText(entry.ErrorMessage, 0)
+}
+
+func diagnosticText(value *string, maxChars int) *string {
+	if value == nil {
+		return nil
+	}
+	s := *value
+	if maxChars > 0 {
+		count := 0
+		for index := range s {
+			if count == maxChars {
+				s = s[:index]
+				break
+			}
+			count++
+		}
+	}
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, "�"), "\x00", "�")
+	return &s
+}
+
+var errInvalidSnapshot = errors.New("invalid settlement snapshot")
+
+func permanentSettlementError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.Is(err, errInvalidSnapshot) || errors.Is(err, gorm.ErrRecordNotFound) ||
+		errors.Is(err, gorm.ErrCheckConstraintViolated) || errors.Is(err, gorm.ErrDuplicatedKey) || errors.Is(err, gorm.ErrForeignKeyViolated) ||
+		(errors.As(err, &pgErr) && (strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")))
+}
+
 func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock clause.Locking) (*settlementSnapshot, error) {
 	var settled *settlementSnapshot
+	var raw []byte
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job model.PendingSettlement
 		err := tx.Clauses(rowLock).Where("request_id = ?", requestID).Take(&job).Error
@@ -84,10 +123,20 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 		if err != nil {
 			return err
 		}
-		var snapshot settlementSnapshot
-		if err := json.Unmarshal(job.Snapshot, &snapshot); err != nil {
-			return err
+		if job.LastError != nil {
+			return fmt.Errorf("settlement needs manual repair: %s", *job.LastError)
 		}
+		raw = job.Snapshot
+		var snapshot settlementSnapshot
+		if err := json.Unmarshal(raw, &snapshot); err != nil {
+			return fmt.Errorf("%w: %v", errInvalidSnapshot, err)
+		}
+		if snapshot.Log.RequestID != requestID || snapshot.Billing.RequestID != requestID ||
+			snapshot.Log.UserID == nil || *snapshot.Log.UserID != snapshot.Billing.UserID ||
+			snapshot.Log.Model != snapshot.Billing.Model {
+			return fmt.Errorf("%w: request, user or model mismatch", errInvalidSnapshot)
+		}
+		normalizeSettlementDiagnostics(&snapshot.Log)
 		insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "request_id"}}, DoNothing: true}).Create(&snapshot.Log)
 		if insert.Error != nil {
 			return insert.Error
@@ -100,19 +149,28 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 		} else if err := debitUser(tx, &snapshot.Billing, rowLock); err != nil {
 			return err
 		}
-		if payload := snapshot.Payload; payload != nil {
-			payload.CreatedAt = snapshot.Log.CreatedAt
-			// 原文为可选诊断数据，写入失败不能撤销已核算的消费。
-			if err := tx.Transaction(func(savepoint *gorm.DB) error {
-				return (&logRepo{db: savepoint}).CreatePayload(ctx, payload)
-			}); err != nil {
-				log.Printf("[billing] write request payload %s: %v", requestID, err)
-			}
-		}
 		settled = &snapshot
 		return tx.Delete(&job).Error
 	})
-	return settled, err
+	if err != nil {
+		if raw != nil && permanentSettlementError(err) {
+			mark := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
+				Where("request_id = ? AND snapshot = ? AND last_error IS NULL", requestID, raw).Update("last_error", err.Error())
+			if mark.Error != nil {
+				return nil, errors.Join(err, mark.Error)
+			}
+			return nil, fmt.Errorf("settlement needs manual repair: %w", err)
+		}
+		return nil, err
+	}
+	if settled != nil && settled.Payload != nil {
+		// Optional diagnostics may time out independently after the debit commits.
+		settled.Payload.CreatedAt = settled.Log.CreatedAt
+		if err := r.CreatePayload(ctx, settled.Payload); err != nil {
+			log.Printf("[billing] write request payload %s: %v", requestID, err)
+		}
+	}
+	return settled, nil
 }
 
 func debitUser(tx *gorm.DB, bill *model.BillingRecord, rowLock clause.Locking) error {
@@ -122,6 +180,11 @@ func debitUser(tx *gorm.DB, bill *model.BillingRecord, rowLock clause.Locking) e
 	var user model.User
 	if err := tx.Clauses(rowLock).
 		Select("id", "balance").First(&user, bill.UserID).Error; err != nil {
+		return err
+	}
+	// Stamp the posting after obtaining the balance lock, including older snapshots
+	// that contain the request time in Billing.CreatedAt.
+	if err := tx.Raw("SELECT clock_timestamp()").Scan(&bill.CreatedAt).Error; err != nil {
 		return err
 	}
 	before := user.Balance
@@ -141,8 +204,8 @@ func debitUser(tx *gorm.DB, bill *model.BillingRecord, rowLock clause.Locking) e
 
 // RunSettlementRecovery 启动时立即恢复已持久化的请求，之后定期重试。
 // 按主键游标遍历，每笔单独限时，持续被锁的账户不会挡住其他账户。
-func RunSettlementRecovery(ctx context.Context, db *gorm.DB, rdb *redis.Client) {
-	repo := &logRepo{db: db, backup: newSettlementBackup(rdb)}
+func RunSettlementRecovery(ctx context.Context, db *gorm.DB, backup *SettlementBackup) {
+	repo := &logRepo{db: db, backup: backup}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -166,7 +229,7 @@ func (r *logRepo) retrySettlements(ctx context.Context) error {
 	for {
 		var ids []string
 		if err := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
-			Where("request_id > ?", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
+			Where("request_id > ? AND last_error IS NULL", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
 			return err
 		}
 		for _, id := range ids {

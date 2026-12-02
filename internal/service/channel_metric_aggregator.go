@@ -31,6 +31,7 @@ func NewChannelMetricAggregator(repo postgresql.ChannelMetricRepo) *ChannelMetri
 
 // Run 启动聚合协程：先回填最近 7 天，随后每 60 秒重算最近 2 分钟；ctx 取消后退出
 func (a *ChannelMetricAggregator) Run(ctx context.Context) {
+	lastEnd := time.Now().Truncate(time.Minute)
 	a.Backfill(ctx, metricBackfillWindow)
 
 	ticker := time.NewTicker(metricAggregateInterval)
@@ -41,8 +42,11 @@ func (a *ChannelMetricAggregator) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			end := time.Now().Truncate(time.Minute)
-			if _, err := a.repo.AggregateRange(ctx, end.Add(-metricIncrementalWindow), end); err != nil {
+			start := lastEnd.Add(-metricIncrementalWindow + metricAggregateInterval)
+			if _, err := a.repo.AggregateRange(ctx, start, end); err != nil {
 				log.Printf("[METRICS] 增量聚合失败: %v", err)
+			} else {
+				lastEnd = end
 			}
 		}
 	}

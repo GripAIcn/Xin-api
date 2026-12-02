@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,15 +26,32 @@ import (
 )
 
 func main() {
-	// 1. 加载全局静态配置中心（OLTP 静态业务配置）
-	// 假设你的 config 包提供了全局加载函数，如 config.Load()
 	cfg := config.Load()
+	runGateway(cfg, ":"+cfg.Server.Port)
+}
 
+func runGateway(cfg *config.Config, addr string) {
 	// 2. 初始化 PostgreSQL 核心驱动
 	db := postgresql.NewPostgres(cfg.Billing.USDCNYRate, cfg.Admin.InitPassword)
 
 	// 3. 初始化 Redis 分布式协同层
 	rdb := storeRedis.NewRedisClient(cfg.Redis)
+	backup, err := postgresql.OpenSettlementBackup(db, rdb)
+	if err != nil {
+		log.Fatalf("open settlement backup: %v", err)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "claim-legacy-settlement" {
+		if len(os.Args) != 4 {
+			log.Fatal("usage: xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := backup.ClaimLegacySettlement(ctx, os.Args[2], os.Args[3]); err != nil {
+			log.Fatalf("claim legacy settlement: %v", err)
+		}
+		log.Printf("legacy settlement %s queued for recovery", os.Args[3])
+		return
+	}
 
 	// 4. 数据面组件初始化
 	channelRepo := postgresql.NewChannelRepo(db)
@@ -39,15 +59,15 @@ func main() {
 	breaker := service.NewCircuitBreaker(rdb, channelRepo, cfg.CircuitBreaker)
 
 	// 启动熔断恢复协程
-	go breaker.RecoveryLoop(context.Background(), cfg.CircuitBreaker.RecoveryInterval)
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	defer cancelWorkers()
+	go breaker.RecoveryLoop(workerCtx, cfg.CircuitBreaker.RecoveryInterval)
 
 	// 5.1 渠道指标聚合：启动回填最近 7 天，之后每 60 秒增量重算
 	metricRepo := postgresql.NewChannelMetricRepo(db)
 	metricAggregator := service.NewChannelMetricAggregator(metricRepo)
-	workerCtx, cancelWorkers := context.WithCancel(context.Background())
-	defer cancelWorkers()
 	go metricAggregator.Run(workerCtx)
-	go postgresql.RunSettlementRecovery(workerCtx, db, rdb)
+	go postgresql.RunSettlementRecovery(workerCtx, db, backup)
 
 	// 6. 构建无状态控制面 Engine
 	//gin.SetMode(gin.ReleaseMode) // 生产环境切换为 Release 模式以榨干 Gin 的性能
@@ -68,7 +88,7 @@ func main() {
 	}))
 
 	// 6. 【控制面】动态路由与核心鉴权切面总装
-	router.SetupRouter(r, db, *cfg, breaker, rdb, metricAggregator)
+	router.SetupRouter(r, db, *cfg, breaker, rdb, metricAggregator, backup)
 
 	// 7. 静态前端 SPA (生产模式)
 	// 静态资源缓存策略：必须在静态路由注册前声明。
@@ -115,35 +135,55 @@ func main() {
 		c.File("./web/dist/app.html")
 	})
 
-	// ==========================================
-	// 8. 生产级优化：优雅启停 (Graceful Shutdown)
-	// ==========================================
-	srv := &http.Server{
-		Addr:    ":" + cfg.Server.Port, // 比如 :8080
-		Handler: r,
+	stop, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
 	}
-
-	// 开启常驻协程监听 HTTP 请求，避免阻塞主线程
-	go func() {
-		log.Printf("[CONTROL-PLANE] Xin-api Admin Server is running on %s", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("网关控制面意外退役: %v", err)
-		}
-	}()
-
-	// 等待系统中断信号（如 K8s 扩缩容、Ctrl+C、kill 进程）
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	log.Println("[CONTROL-PLANE] Shutting down server safely...")
-	cancelWorkers() // 待结算任务已持久化，下次启动会继续处理
-
-	// 给未能处理完的请求 5 秒的宽限撤退时间 (Context Timeout)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatal("Server forced to shutdown:", err)
+	log.Printf("[CONTROL-PLANE] Xin-api Admin Server is running on %s", listener.Addr())
+	if err := serveGateway(stop, listener, r, 5*time.Second); err != nil {
+		log.Fatalf("serve gateway: %v", err)
 	}
-
 	log.Println("[CONTROL-PLANE] Xin-api Server exited safely.")
+}
+
+// Shutdown closes the listener immediately. After the grace period, interrupt
+// remaining upstream I/O, then let each handler finish its bounded billing handoff.
+func serveGateway(stop context.Context, listener net.Listener, handler http.Handler, grace time.Duration) error {
+	requests, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	var active sync.RWMutex
+	srv := &http.Server{
+		BaseContext: func(net.Listener) context.Context { return requests },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.RLock()
+			defer active.RUnlock()
+			if requests.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stop.Done():
+	}
+
+	log.Println("[CONTROL-PLANE] Draining active requests...")
+	drain, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	err := srv.Shutdown(drain)
+	if errors.Is(err, context.DeadlineExceeded) {
+		cancelRequests()
+		err = srv.Close()
+		// Close unblocks slow readers/writers but does not join their handlers.
+		active.Lock()
+		active.Unlock()
+	}
+	return err
 }

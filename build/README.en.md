@@ -154,6 +154,18 @@ docker volume inspect xin-api_postgres_data
 
 ## Day-to-Day Operations
 
+### Upgrading settlement recovery
+
+Gateways for one PostgreSQL ledger share the UUID stored in `settlement_ledgers`. Redis backup entries are scoped to this UUID and checked against the destination database during recovery. Keep the UUID for disaster recovery of the same ledger. When cloning a database as an independent environment, run `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1` in the copy before starting its gateway. Give the copy a separate Redis logical database for other caches.
+
+Records in the legacy Redis hash `xin:billing:pending_settlements` have no ledger identity. Stop the older gateways that consume this hash during upgrade. The new gateway reports outstanding legacy entries on startup and retains them for individual assignment.
+
+1. Inspect the hash with `redis-cli HSCAN xin:billing:pending_settlements 0` and continue with each returned cursor until it reaches zero. Verify ownership from the request ID and gateway logs or billing evidence. Numeric user IDs can coincide across ledgers. Leave entries with unknown ownership in place.
+2. Read `SELECT ledger_id FROM settlement_ledgers WHERE slot = 1` in the target ledger. Using that instance's configuration, run `docker compose exec app ./xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID` with the verified values. It checks the ledger UUID and atomically moves the selected entry to its recovery queue.
+3. Verify the charge by request ID in the target ledger's `billing_records` table.
+
+Recovery pauses snapshots with invalid data and records the reason. Run `SELECT request_id, last_error FROM pending_settlements WHERE last_error IS NOT NULL` to list entries that need attention. After verifying the original usage and prices, correct the affected snapshot and clear its `last_error` in the same transaction to resume recovery.
+
 ```bash
 # Status including health check results
 docker compose ps

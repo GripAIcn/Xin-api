@@ -27,6 +27,10 @@ type PageData[T any] struct {
 	PageSize int   `json:"page_size"`
 }
 
+const adminFailureKey = "response.admin_failed"
+
+func AdminFailed(c *gin.Context) bool { return c.GetBool(adminFailureKey) }
+
 // AdminSuccess 控制面成功返回
 func AdminSuccess[T any](c *gin.Context, data T) {
 	c.JSON(http.StatusOK, AdminResponse[T]{
@@ -54,6 +58,7 @@ func AdminFail(c *gin.Context, bizCode int) {
 
 // AdminFailMsg 控制面业务异常返回，支持按场景覆盖提示文案
 func AdminFailMsg(c *gin.Context, bizCode int, message string) {
+	c.Set(adminFailureKey, true)
 	if message == "" {
 		message = Msg(bizCode)
 	}

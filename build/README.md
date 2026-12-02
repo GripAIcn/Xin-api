@@ -154,6 +154,18 @@ docker volume inspect xin-api_postgres_data
 
 ## 日常运维
 
+### 结算补记与旧队列升级
+
+同一 PostgreSQL 账库的所有网关实例共用 `settlement_ledgers` 中的 UUID。Redis 备用记录按这个 UUID 分区，恢复时也会核对 PostgreSQL 中的标识。灾备接管同一账库时保留这行数据。若将数据库克隆为独立环境，请在该副本启动网关前执行 `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1`，并为副本配置独立的 Redis 逻辑库以隔离其他缓存。
+
+升级前的 Redis 哈希 `xin:billing:pending_settlements` 没有账库标识。升级时先停止使用该旧队列的旧版本实例。新版本会在启动日志中提示遗留记录，保留它们供逐笔认领。
+
+1. 用 `redis-cli HSCAN xin:billing:pending_settlements 0` 检查遗留记录；继续扫描返回的游标直至为零。按请求 ID 结合网关日志或账务凭证确认归属。同一 Redis 库服务多个账库时，数值用户 ID 可能相同；归属待核实的记录保留在原处。
+2. 在目标账库执行 `SELECT ledger_id FROM settlement_ledgers WHERE slot = 1`。使用目标实例的配置运行 `docker compose exec app ./xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID`，将两个参数替换为上步核对的值。命令核验目标 UUID 后原子转移这一条记录，后台按请求 ID 幂等补记。
+3. 在目标账库的 `billing_records` 中按请求 ID 核对入账。
+
+对无法解析或违反账务约束的快照，恢复任务会保留原文和错误原因并暂停重试。使用 `SELECT request_id, last_error FROM pending_settlements WHERE last_error IS NOT NULL` 查看待人工处理的记录。核对原始用量和单价后，在同一事务修正对应快照并清空其 `last_error`，后台会继续补记。
+
 ```bash
 # 查看状态（含健康检查结果）
 docker compose ps

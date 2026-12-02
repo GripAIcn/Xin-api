@@ -78,7 +78,7 @@ func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteRes
 		if ch.Weight <= 0 {
 			continue
 		}
-		if !supportsProtocol(ch, req.Protocol) {
+		if !SupportsProtocol(ch, req.Protocol) {
 			continue
 		}
 		if r.breaker != nil {
@@ -129,10 +129,10 @@ func (r *WeightedRouter) Route(ctx context.Context, req RouteRequest) (*RouteRes
 	}, nil
 }
 
-// supportsProtocol 判断渠道是否支持指定协议；protocol 为空或渠道未登记协议视为「全协议支持」
+// SupportsProtocol 判断渠道是否支持指定协议；protocol 为空或渠道未登记协议视为「全协议支持」
 // responses / gemini / messages 入站都会归一化为 OpenAI Chat 上游请求，
 // 因此声明 chat 的渠道同样支持这些协议
-func supportsProtocol(ch model.Channel, protocol string) bool {
+func SupportsProtocol(ch model.Channel, protocol string) bool {
 	if protocol == "" || len(ch.Protocol) == 0 {
 		return true
 	}

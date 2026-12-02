@@ -103,6 +103,7 @@ export default function UsersView() {
   const updateStatus = useUsersStore((s) => s.updateStatus)
   const resetPassword = useUsersStore((s) => s.resetPassword)
   const recharge = useUsersStore((s) => s.recharge)
+  const checkRecharge = useUsersStore((s) => s.checkRecharge)
 
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -115,6 +116,7 @@ export default function UsersView() {
   const rechargeInFlight = useRef(false)
   const [pending, setPending] = useState<ReturnType<typeof pendingRecharges>>([])
   const [showNewRecharge, setShowNewRecharge] = useState(false)
+  const rechargeUser = users.find((user) => user.id === rechargeTarget?.id)
 
   const [resetTarget, setResetTarget] = useState<User | null>(null)
   const [resetSubmitting, setResetSubmitting] = useState(false)
@@ -191,6 +193,25 @@ export default function UsersView() {
       setShowNewRecharge(saved.length === 0)
       rechargeForm.reset({ amount: 0 })
       toast.error((e as Error)?.message || '充值未确认')
+    } finally {
+      rechargeInFlight.current = false
+      setRechargeSubmitting(false)
+    }
+  }
+
+  const checkPending = async (operationID: string) => {
+    if (!rechargeTarget || rechargeInFlight.current) return
+    rechargeInFlight.current = true
+    setRechargeSubmitting(true)
+    try {
+      const posted = await checkRecharge(rechargeTarget.id, operationID)
+      const saved = pendingRecharges(rechargeTarget.id)
+      setPending(saved)
+      setShowNewRecharge(saved.length === 0)
+      if (posted) toast.success('这笔充值已入账')
+      else toast.info('暂未查到入账记录，可用原单号重试')
+    } catch (e) {
+      toast.error((e as Error)?.message || '查询充值结果失败')
     } finally {
       rechargeInFlight.current = false
       setRechargeSubmitting(false)
@@ -511,8 +532,8 @@ export default function UsersView() {
           <DialogHeader>
             <DialogTitle>充值</DialogTitle>
             <DialogDescription>
-              为用户「{rechargeTarget?.username}」增加余额（当前{' '}
-              {rechargeTarget?.balance} {rechargeTarget?.currency || 'CNY'}）
+              为用户「{rechargeTarget?.username}」增加余额（最近查询余额{' '}
+              {rechargeUser?.balance ?? '—'} {rechargeTarget?.currency || 'CNY'}）
             </DialogDescription>
           </DialogHeader>
           {pending.length > 0 && !showNewRecharge ? (
@@ -530,13 +551,22 @@ export default function UsersView() {
                         单号尾号 {item.operationID.slice(-8)}
                       </p>
                     </div>
-                    <Button
-                      variant="outline"
-                      disabled={rechargeSubmitting}
-                      onClick={() => void submitRecharge(item.amount, item.operationID)}
-                    >
-                      重试此笔
-                    </Button>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="outline"
+                        disabled={rechargeSubmitting}
+                        onClick={() => void checkPending(item.operationID)}
+                      >
+                        查询结果
+                      </Button>
+                      <Button
+                        variant="outline"
+                        disabled={rechargeSubmitting}
+                        onClick={() => void submitRecharge(item.amount, item.operationID)}
+                      >
+                        重试此笔
+                      </Button>
+                    </div>
                   </li>
                 ))}
               </ul>

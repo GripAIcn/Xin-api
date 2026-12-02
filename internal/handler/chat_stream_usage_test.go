@@ -40,11 +40,12 @@ func runStreamRequest(t *testing.T, protocol, provider, request string, serve ht
 	adapters := adapter.NewRegistry()
 	adapters.Register(adapter.NewOpenAIAdapter)
 	adapters.Register(adapter.NewAnthropicAdapter)
+	adapters.Register(adapter.NewGeminiAdapter)
 	price := &model.PriceSnapshot{OutputPrice: model.MoneyFromFloat(1_000_000), Currency: model.CurrencyCNY, Ratio: 1}
-	logs := &priceTestLogs{priceByChannel: map[int64]*model.PriceSnapshot{1: price}}
+	logs := &priceTestLogs{}
 	channel := model.Channel{ID: 1, Provider: provider, BaseURL: upstream.URL, Weight: 1}
 	breaker := &streamTestBreaker{}
-	h := NewChatHandler(priceTestChannels{channels: []model.Channel{channel}}, offlinePriceTestCache(t), time.Minute,
+	h := NewChatHandler(&priceTestChannels{channels: []model.Channel{channel}, priceByChannel: map[int64]*model.PriceSnapshot{1: price}}, offlinePriceTestCache(t), time.Minute,
 		routing.NewWeightedRouter(nil, nil), breaker, service.NewStreamProxy(time.Second, 0, 150*time.Millisecond),
 		adapters, inbound.NewRegistry(), logs, priceTestUser{}, nil, "", false, false)
 	w := streamTestWriter{httptest.NewRecorder()}
@@ -158,6 +159,44 @@ func TestInterruptedAnthropicStreamsRecordOutcomeAndKnownUsage(t *testing.T) {
 			}
 			if b == nil || b.InputTokens != 10 || b.OutputTokens != 1 || b.SettleCost.String() != "1" {
 				t.Fatalf("partial usage not billed: %+v", b)
+			}
+		})
+	}
+}
+
+func TestGeminiBillsReasoningTokensOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const metadata = `"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":90,"totalTokenCount":105}`
+	const candidate = `"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]`
+	for _, tc := range []struct{ protocol, request, endpoint string }{
+		{"chat", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, ":generateContent"},
+		{"gemini", `{"contents":[{"parts":[{"text":"hi"}]}]}`, ":streamGenerateContent?alt=sse"},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			body, logs, channelErr := runStreamRequest(t, tc.protocol, "gemini", tc.request, func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.RequestURI(), tc.endpoint) {
+					t.Errorf("upstream URL = %s", r.URL.RequestURI())
+				}
+				if tc.protocol == "gemini" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, "data: {"+metadata+"}\n\ndata: {"+candidate+"}\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, "{"+candidate+","+metadata+"}")
+				}
+			})
+			b := logs.billing
+			if channelErr != nil || b == nil || b.InputTokens != 12 || b.OutputTokens != 93 || b.SettleCost.String() != "93" || logs.log == nil || logs.log.ReasoningTokens != 90 {
+				t.Fatalf("channel=%v billing=%+v log=%+v", channelErr, b, logs.log)
+			}
+			fields := []string{`"completion_tokens":93`, `"reasoning_tokens":90`, `"total_tokens":105`}
+			if tc.protocol == "gemini" {
+				fields = []string{`"candidatesTokenCount":3`, `"thoughtsTokenCount":90`, `"totalTokenCount":105`}
+			}
+			for _, field := range fields {
+				if !strings.Contains(body, field) {
+					t.Errorf("missing %s in %s", field, body)
+				}
 			}
 		})
 	}

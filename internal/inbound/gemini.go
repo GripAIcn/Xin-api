@@ -234,11 +234,16 @@ func (c geminiContent) chatContent() any {
 
 // geminiUsage OpenAI usage → Gemini usageMetadata
 func geminiUsage(u *chatUsage) map[string]any {
-	return map[string]any{
+	usage := map[string]any{
 		"promptTokenCount":     u.PromptTokens,
 		"candidatesTokenCount": u.CompletionTokens,
 		"totalTokenCount":      u.TotalTokens,
 	}
+	if details := u.CompletionTokensDetails; details != nil && details.ReasoningTokens > 0 {
+		usage["thoughtsTokenCount"] = details.ReasoningTokens
+		usage["candidatesTokenCount"] = max(0, u.CompletionTokens-details.ReasoningTokens)
+	}
+	return usage
 }
 
 // geminiErrorBody 组装 Gemini 原生错误体

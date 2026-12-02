@@ -33,7 +33,7 @@ import { fetchLogDetail } from '@/api/modules/logs'
 import { formatDate, formatTime } from '@/lib/format'
 import { resolveRange, RANGE_OPTIONS, type RangeKey } from '@/lib/time-range'
 import { useAuthStore } from '@/stores/auth'
-import { useLogsStore } from '@/stores/logs'
+import { useLogsStore, type LogsQuery } from '@/stores/logs'
 import type { LogDetail, LogItem, LogListQuery, LogType } from '@/types/api'
 
 // 类型中文映射（与后端 log_type 枚举一致）
@@ -360,10 +360,6 @@ export default function LogsView() {
   const pageSize = useLogsStore((s) => s.pageSize)
   const loading = useLogsStore((s) => s.loading)
   const fetchList = useLogsStore((s) => s.fetchList)
-  const setFilter = useLogsStore((s) => s.setFilter)
-  const resetFilters = useLogsStore((s) => s.resetFilters)
-  const setPage = useLogsStore((s) => s.setPage)
-  const setPageSize = useLogsStore((s) => s.setPageSize)
   const isAdmin = useAuthStore((s) => s.isAdmin)
 
   // 筛选栏本地态（点击「查询」时才写入 store）
@@ -388,11 +384,10 @@ export default function LogsView() {
 
   useEffect(() => {
     // 首次进入按默认时间范围（当天）查询
-    setFilter(resolveRange('today'))
-    void fetchList().catch((e) => {
+    void fetchList({ filters: resolveRange('today') }).catch((e) => {
       toast.error((e as Error)?.message || '加载日志列表失败')
     })
-  }, [fetchList, setFilter])
+  }, [fetchList])
 
   const buildFilters = (): LogListQuery => ({
     log_type: logType === 'all' ? undefined : (logType as LogType),
@@ -409,10 +404,9 @@ export default function LogsView() {
     ...resolveRange(timeRange),
   })
 
-  const handleSearch = async () => {
-    setFilter(buildFilters())
+  const load = async (query: LogsQuery) => {
     try {
-      await fetchList()
+      await fetchList(query)
     } catch (e) {
       toast.error((e as Error)?.message || '加载日志列表失败')
     }
@@ -431,42 +425,7 @@ export default function LogsView() {
     setIsStream('all')
     setStatus('all')
     setTimeRange('today')
-    resetFilters()
-    setFilter(resolveRange('today'))
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载日志列表失败')
-    }
-  }
-
-  const handlePrev = async () => {
-    if (page <= 1) return
-    setPage(page - 1)
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载日志列表失败')
-    }
-  }
-
-  const handleNext = async () => {
-    if (page >= totalPages) return
-    setPage(page + 1)
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载日志列表失败')
-    }
-  }
-
-  const handlePageSizeChange = async (value: string) => {
-    setPageSize(Number(value))
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载日志列表失败')
-    }
+    await load({ filters: resolveRange('today') })
   }
 
   const openDetail = async (row: LogItem) => {
@@ -641,7 +600,7 @@ export default function LogsView() {
             </Field>
 
             <div className="flex items-center gap-2">
-              <Button onClick={() => void handleSearch()} disabled={loading}>
+              <Button onClick={() => void load({ filters: buildFilters() })} disabled={loading}>
                 <Search />
                 查询
               </Button>
@@ -779,7 +738,8 @@ export default function LogsView() {
             <span className="text-sm text-muted-foreground">每页</span>
             <Select
               value={String(pageSize)}
-              onValueChange={(v) => void handlePageSizeChange(v)}
+              disabled={loading}
+              onValueChange={(v) => void load({ pageSize: Number(v) })}
             >
               <SelectTrigger className="w-20" size="sm">
                 <SelectValue />
@@ -798,7 +758,7 @@ export default function LogsView() {
               variant="outline"
               size="sm"
               disabled={loading || page <= 1}
-              onClick={() => void handlePrev()}
+              onClick={() => void load({ page: page - 1 })}
             >
               上一页
             </Button>
@@ -806,7 +766,7 @@ export default function LogsView() {
               variant="outline"
               size="sm"
               disabled={loading || page >= totalPages}
-              onClick={() => void handleNext()}
+              onClick={() => void load({ page: page + 1 })}
             >
               下一页
             </Button>
