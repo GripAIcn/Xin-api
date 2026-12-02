@@ -107,7 +107,8 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
 		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost,
 		COALESCE(AVG(l.latency_ms), 0)::float8 AS avg_latency_ms,
-		COALESCE(AVG(l.ttft_ms), 0)::float8 AS avg_ttft_ms
+		COALESCE(AVG(l.ttft_ms), 0)::float8 AS avg_ttft_ms,
+		COUNT(l.ttft_ms) AS ttft_sample_count
 	` + requestCostFrom + ` WHERE ` + where
 	if err := r.db.WithContext(ctx).Raw(overviewSQL, args...).Scan(&stats.Overview).Error; err != nil {
 		return nil, err
@@ -152,7 +153,8 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		channelSQL := `SELECT l.channel_id AS channel_id, ch.name AS channel_name,
 		COUNT(*)::bigint AS request_count,
 		COALESCE(COUNT(*) FILTER (WHERE l.status = 'success')::numeric / NULLIF(COUNT(*), 0), 0)::float8 AS success_rate,
-		COALESCE(AVG(l.latency_ms), 0)::float8 AS avg_latency_ms
+		COALESCE(AVG(l.latency_ms), 0)::float8 AS avg_latency_ms,
+		AVG(l.ttft_ms)::float8 AS avg_ttft_ms
 	FROM request_logs l
 	LEFT JOIN channels ch ON ch.id = l.channel_id
 	WHERE l.channel_id IS NOT NULL AND ` + where + `

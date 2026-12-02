@@ -20,12 +20,22 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
   loading: false,
   error: null,
 
-  setRange: (range) => set({ range }),
+  setRange: (range) => {
+    if (range === get().range) return
+    requestSeq++
+    set({ range, stats: null, error: null, loading: true })
+  },
 
   fetchStats: async (range) => {
     const nextRange = range ?? get().range
+    const previous = get().stats
     const seq = ++requestSeq
-    set({ loading: true, error: null, range: nextRange })
+    set({
+      loading: true,
+      error: null,
+      range: nextRange,
+      stats: previous?.range === nextRange ? previous : null,
+    })
     try {
       const stats = await dashboardApi.fetchDashboardStats(nextRange)
       if (seq !== requestSeq) return
@@ -33,7 +43,6 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
     } catch (error) {
       if (seq !== requestSeq) return
       set({
-        stats: null,
         loading: false,
         error: error instanceof Error ? error.message : '加载失败',
       })

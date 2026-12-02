@@ -588,6 +588,7 @@ export interface DashboardOverview {
   currency: string
   avg_latency_ms: number
   avg_ttft_ms: number
+  ttft_sample_count?: number
 }
 
 // 趋势分桶点（今日按小时、近 N 天按天）
@@ -615,6 +616,7 @@ export interface DashboardChannelRank {
   request_count: number
   success_rate: number
   avg_latency_ms: number
+  avg_ttft_ms: number | null
 }
 
 export interface DashboardErrorRank {

@@ -13,10 +13,11 @@ type DashboardOverview struct {
 	OutputTokens int64 `gorm:"column:output_tokens" json:"output_tokens"`
 	TotalTokens  int64 `gorm:"column:total_tokens" json:"total_tokens"`
 
-	TotalCost    Money   `gorm:"column:total_cost" json:"total_cost"`
-	Currency     string  `gorm:"column:currency" json:"currency"`
-	AvgLatencyMs float64 `gorm:"column:avg_latency_ms" json:"avg_latency_ms"`
-	AvgTTFTMs    float64 `gorm:"column:avg_ttft_ms" json:"avg_ttft_ms"`
+	TotalCost       Money   `gorm:"column:total_cost" json:"total_cost"`
+	Currency        string  `gorm:"column:currency" json:"currency"`
+	AvgLatencyMs    float64 `gorm:"column:avg_latency_ms" json:"avg_latency_ms"`
+	AvgTTFTMs       float64 `gorm:"column:avg_ttft_ms" json:"avg_ttft_ms"`
+	TTFTSampleCount int64   `gorm:"column:ttft_sample_count" json:"ttft_sample_count"`
 }
 
 // DashboardTrendPoint 仪表盘趋势分桶点（今日按小时、近 N 天按天）
@@ -41,11 +42,12 @@ type DashboardModelRank struct {
 
 // DashboardChannelRank 渠道调用排行项
 type DashboardChannelRank struct {
-	ChannelID    int64   `gorm:"column:channel_id" json:"channel_id"`
-	ChannelName  *string `gorm:"column:channel_name" json:"channel_name"`
-	RequestCount int64   `gorm:"column:request_count" json:"request_count"`
-	SuccessRate  float64 `gorm:"column:success_rate" json:"success_rate"`
-	AvgLatencyMs float64 `gorm:"column:avg_latency_ms" json:"avg_latency_ms"`
+	ChannelID    int64    `gorm:"column:channel_id" json:"channel_id"`
+	ChannelName  *string  `gorm:"column:channel_name" json:"channel_name"`
+	RequestCount int64    `gorm:"column:request_count" json:"request_count"`
+	SuccessRate  float64  `gorm:"column:success_rate" json:"success_rate"`
+	AvgLatencyMs float64  `gorm:"column:avg_latency_ms" json:"avg_latency_ms"`
+	AvgTTFTMs    *float64 `gorm:"column:avg_ttft_ms" json:"avg_ttft_ms"`
 }
 
 // DashboardErrorRank 错误排行项
@@ -56,9 +58,9 @@ type DashboardErrorRank struct {
 
 // DashboardStats 仪表盘统计聚合结果（GET /v1/dashboard/stats）
 type DashboardStats struct {
-	Range      string `json:"range"`
-	StartTime  time.Time `json:"start_time"`
-	EndTime    time.Time `json:"end_time"`
+	Range     string    `json:"range"`
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
 
 	Overview    DashboardOverview      `json:"overview"`
 	Trend       []DashboardTrendPoint  `json:"trend"`
