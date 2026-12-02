@@ -18,7 +18,7 @@ type cancellationBillingRepo struct {
 	bounded    bool
 }
 
-func (r *cancellationBillingRepo) CreateWithBilling(ctx context.Context, log *model.RequestLog, bill *model.BillingRecord) error {
+func (r *cancellationBillingRepo) CreateWithBilling(ctx context.Context, log *model.RequestLog, bill *model.BillingRecord, _ *model.RequestPayload) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -36,7 +36,7 @@ func TestSettleUsageAfterClientDisconnect(t *testing.T) {
 	res := &service.ForwardResult{StatusCode: 200, HasUsage: true, InputTokens: 10, OutputTokens: 8, IsStream: true, IsCancelled: true, CancelledBy: "client"}
 	price := &model.PriceSnapshot{OutputPrice: model.MoneyFromFloat(1_000_000), Ratio: 1, Currency: model.CurrencyCNY}
 
-	h.settleSuccess(ctx, "req-test", "test", "", "chat", 1, 2, "", time.Now(), nil, &model.Channel{ID: 3}, nil, nil, &model.User{}, price, res)
+	h.settleUsage(ctx, "req-test", "test", "", "chat", 1, 2, "", time.Now(), nil, &model.Channel{ID: 3}, nil, nil, &model.User{}, price, nil, res)
 
 	if repo.writeCount != 1 || !repo.bounded {
 		t.Fatalf("writeCount=%d bounded=%v", repo.writeCount, repo.bounded)

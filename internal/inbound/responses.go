@@ -896,6 +896,12 @@ func (c *responsesCodec) UpstreamError(upstreamStatus int, upstreamBody []byte) 
 	return upstreamStatus, upstreamBody
 }
 
+func (c *responsesCodec) EncodeStreamError(_ int, code, message string) []byte {
+	var buf bytes.Buffer
+	c.emit(&buf, "error", map[string]any{"code": code, "message": message, "param": nil})
+	return buf.Bytes()
+}
+
 // KeepaliveEvent 空闲保活：SSE 注释行，Responses 客户端解析层直接忽略
 func (c *responsesCodec) KeepaliveEvent() []byte {
 	return []byte(": ping\n\n")

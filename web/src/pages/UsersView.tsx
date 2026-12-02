@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { zodResolver } from '@hookform/resolvers/zod'
 import {
   CircleOff,
@@ -53,7 +53,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { formatDate } from '@/lib/format'
-import { useUsersStore } from '@/stores/users'
+import { pendingRecharges, useUsersStore } from '@/stores/users'
 import type { User } from '@/types/api'
 
 const createUserSchema = z.object({
@@ -112,6 +112,9 @@ export default function UsersView() {
 
   const [rechargeTarget, setRechargeTarget] = useState<User | null>(null)
   const [rechargeSubmitting, setRechargeSubmitting] = useState(false)
+  const rechargeInFlight = useRef(false)
+  const [pending, setPending] = useState<ReturnType<typeof pendingRecharges>>([])
+  const [showNewRecharge, setShowNewRecharge] = useState(false)
 
   const [resetTarget, setResetTarget] = useState<User | null>(null)
   const [resetSubmitting, setResetSubmitting] = useState(false)
@@ -168,21 +171,28 @@ export default function UsersView() {
 
   const openRecharge = (row: User) => {
     rechargeForm.reset({ amount: 0 })
+    const saved = pendingRecharges(row.id)
+    setPending(saved)
+    setShowNewRecharge(saved.length === 0)
     setRechargeTarget(row)
   }
 
-  const onSubmitRecharge = async (values: RechargeValues) => {
-    if (!rechargeTarget || rechargeSubmitting) return
+  const submitRecharge = async (amount: number, retryOperationID?: string) => {
+    if (!rechargeTarget || rechargeInFlight.current) return
+    rechargeInFlight.current = true
     setRechargeSubmitting(true)
     try {
-      await recharge(rechargeTarget.id, values.amount)
-      toast.success('充值成功')
+      await recharge(rechargeTarget.id, amount, retryOperationID)
+      toast.success(retryOperationID ? '已确认这笔充值' : '充值成功')
       setRechargeTarget(null)
     } catch (e) {
-      toast.error((e as Error)?.message || '充值失败', {
-        description: '若未收到确认，可在本标签页使用相同金额重试。',
-      })
+      const saved = pendingRecharges(rechargeTarget.id)
+      setPending(saved)
+      setShowNewRecharge(saved.length === 0)
+      rechargeForm.reset({ amount: 0 })
+      toast.error((e as Error)?.message || '充值未确认')
     } finally {
+      rechargeInFlight.current = false
       setRechargeSubmitting(false)
     }
   }
@@ -505,51 +515,84 @@ export default function UsersView() {
               {rechargeTarget?.balance} {rechargeTarget?.currency || 'CNY'}）
             </DialogDescription>
           </DialogHeader>
-          <Form {...rechargeForm}>
-            <form
-              onSubmit={(event) => {
-                void rechargeForm.handleSubmit(onSubmitRecharge)(event)
-              }}
-              className="space-y-4"
-            >
-              <FormField
-                control={rechargeForm.control}
-                name="amount"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>充值金额</FormLabel>
-                    <FormControl>
-                      <Input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        name={field.name}
-                        ref={field.ref}
-                        value={field.value}
-                        onBlur={field.onBlur}
-                        onChange={(e) => field.onChange(Number(e.target.value))}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
+          {pending.length > 0 && !showNewRecharge ? (
+            <div className="space-y-3">
+              <p className="text-sm text-muted-foreground">
+                以下充值尚未收到确认。重试会沿用原单号，每笔只入账一次。
+              </p>
+              <ul className="max-h-64 space-y-2 overflow-y-auto">
+                {pending.map((item) => (
+                  <li key={item.operationID} className="flex items-center justify-between gap-3">
+                    <div className="text-sm">
+                      <p>{item.amount} {rechargeTarget?.currency || 'CNY'}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {item.createdAt && <>{formatDate(new Date(item.createdAt).toISOString())} · </>}
+                        单号尾号 {item.operationID.slice(-8)}
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      disabled={rechargeSubmitting}
+                      onClick={() => void submitRecharge(item.amount, item.operationID)}
+                    >
+                      重试此笔
+                    </Button>
+                  </li>
+                ))}
+              </ul>
               <DialogFooter>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={rechargeSubmitting}
-                  onClick={() => setRechargeTarget(null)}
-                >
-                  取消
-                </Button>
-                <Button type="submit" disabled={rechargeSubmitting}>
-                  {rechargeSubmitting ? '充值中...' : '确认充值'}
+                <Button disabled={rechargeSubmitting} onClick={() => setShowNewRecharge(true)}>
+                  发起另一笔充值
                 </Button>
               </DialogFooter>
-            </form>
-          </Form>
+            </div>
+          ) : (
+            <Form {...rechargeForm}>
+              <form
+                onSubmit={(event) => {
+                  void rechargeForm.handleSubmit(({ amount }) => submitRecharge(amount))(event)
+                }}
+                className="space-y-4"
+              >
+                <FormField
+                  control={rechargeForm.control}
+                  name="amount"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>充值金额</FormLabel>
+                      <FormControl>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          name={field.name}
+                          ref={field.ref}
+                          value={field.value}
+                          onBlur={field.onBlur}
+                          onChange={(e) => field.onChange(Number(e.target.value))}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={rechargeSubmitting}
+                    onClick={() => setRechargeTarget(null)}
+                  >
+                    取消
+                  </Button>
+                  <Button type="submit" disabled={rechargeSubmitting}>
+                    {rechargeSubmitting ? '充值中...' : '确认充值'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </Form>
+          )}
         </DialogContent>
       </Dialog>
 

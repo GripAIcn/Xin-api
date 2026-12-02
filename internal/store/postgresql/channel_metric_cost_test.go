@@ -7,10 +7,11 @@ import (
 
 	"Xin-api/internal/form"
 	"Xin-api/internal/model"
+	"Xin-api/internal/testutil"
 )
 
 func TestPostgresChannelCostAcrossCurrencies(t *testing.T) {
-	db := newIsolatedPostgres(t)
+	db := testutil.NewIsolatedPostgres(t)
 	if err := db.AutoMigrate(&model.Channel{}, &model.RequestLog{}, &model.BillingRecord{},
 		&model.ChannelMetric{}, &model.ExchangeRate{}); err != nil {
 		t.Fatal(err)

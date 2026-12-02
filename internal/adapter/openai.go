@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,11 +33,28 @@ func (a *openaiAdapter) ExtractModel(body []byte) (string, error) {
 	return req.Model, nil
 }
 
-// BuildUpstreamRequest 直连上游 /v1/chat/completions，仅把 model 改写为上游名，其余原样透传
+// BuildUpstreamRequest 为 OpenAI 兼容上游改写模型，并为流式计费请求用量。
 func (a *openaiAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiKey string) (*UpstreamRequest, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("openai: parse request body failed: %w", err)
+	}
+	if string(raw["stream"]) == "true" {
+		var options map[string]json.RawMessage
+		if b := raw["stream_options"]; b != nil {
+			if err := json.Unmarshal(b, &options); err != nil {
+				return nil, fmt.Errorf("openai: invalid stream_options: %w", err)
+			}
+		}
+		if options == nil {
+			options = make(map[string]json.RawMessage)
+		}
+		options["include_usage"] = json.RawMessage("true")
+		encoded, err := jsonx.Marshal(options)
+		if err != nil {
+			return nil, err
+		}
+		raw["stream_options"] = encoded
 	}
 	if upstreamModel != "" {
 		m, err := jsonx.Marshal(upstreamModel)
@@ -67,6 +85,29 @@ func (a *openaiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 	data := extractSSEData(chunk)
 	if len(data) == 0 || string(data) == "[DONE]" {
 		return chunk, nil
+	}
+	if bytes.Contains(data, []byte(`"error"`)) {
+		var event struct {
+			Error *struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &event) == nil && event.Error != nil {
+			code := event.Error.Code
+			if code == "" {
+				code = event.Error.Type
+			}
+			status := http.StatusBadGateway
+			switch event.Error.Type {
+			case "invalid_request_error":
+				status = http.StatusBadRequest
+			case "rate_limit_error":
+				status = http.StatusTooManyRequests
+			}
+			return nil, newStreamError(status, code, event.Error.Message)
+		}
 	}
 	newData, err := rewriteJSONModel(data, externalModel)
 	if err != nil {

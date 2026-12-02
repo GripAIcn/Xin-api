@@ -610,6 +610,10 @@ func (c *messagesCodec) KeepaliveEvent() []byte {
 	return []byte("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
 
+func (c *messagesCodec) EncodeStreamError(status int, _ string, message string) []byte {
+	return sseEvent("error", response.AnthropicErrorBody(status, message))
+}
+
 // messageStart 事件负载
 func (c *messagesCodec) messageStart() []byte {
 	b, _ := jsonx.Marshal(map[string]any{

@@ -2,6 +2,12 @@ import { create } from 'zustand'
 import type { BillingLogItem, BillingLogQuery } from '@/types/api'
 import * as billingApi from '@/api/modules/billing'
 
+export interface BillingQuery {
+  filters?: BillingLogQuery
+  page?: number
+  pageSize?: number
+}
+
 interface BillingState {
   list: BillingLogItem[]
   total: number
@@ -11,12 +17,7 @@ interface BillingState {
   filters: BillingLogQuery
   loading: boolean
   error: string | null
-  // 合并筛选条件与分页参数拉取列表
-  fetchList: () => Promise<void>
-  // 替换已应用的筛选条件并回到第一页
-  setFilter: (filters: BillingLogQuery) => void
-  setPage: (page: number) => void
-  setPageSize: (pageSize: number) => void
+  fetchList: (query?: BillingQuery) => Promise<void>
 }
 
 let requestSeq = 0
@@ -30,10 +31,14 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
   loading: false,
   error: null,
 
-  fetchList: async () => {
+  fetchList: async (query = {}) => {
     const seq = ++requestSeq
+    const current = get()
+    const filters = query.filters ?? current.filters
+    const pageSize = query.pageSize ?? current.pageSize
+    const resetPage = query.filters !== undefined || query.pageSize !== undefined
+    const page = resetPage ? 1 : Math.max(1, query.page ?? current.page)
     set({ loading: true, error: null })
-    const { filters, page, pageSize } = get()
     try {
       const data = await billingApi.fetchBillingLogs({
         ...filters,
@@ -42,6 +47,7 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
       })
       if (seq !== requestSeq) return
       set({
+        filters,
         list: data?.list ?? [],
         total: data?.total ?? 0,
         page: data?.page ?? page,
@@ -56,17 +62,5 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
       })
       throw e
     }
-  },
-
-  setFilter: (filters) => {
-    set({ filters, page: 1 })
-  },
-
-  setPage: (page) => {
-    set({ page: page < 1 ? 1 : page })
-  },
-
-  setPageSize: (pageSize) => {
-    set({ pageSize, page: 1 })
   },
 }))

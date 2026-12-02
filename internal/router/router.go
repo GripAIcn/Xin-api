@@ -21,7 +21,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	metricAggregator *service.ChannelMetricAggregator) {
 	// 1. 初始化 Handler（注入底层的 DB 仓库和配置）
 	userRepo := postgresql.NewUserRepo(db)
-	logRepo := postgresql.NewLogRepo(db)
+	logRepo := postgresql.NewLogRepo(db, rdb)
 	userHandler := handler.NewUserHandler(userRepo, cfg.JWT, logRepo)
 	logHandler := handler.NewLogHandler(logRepo)
 	dashboardHandler := handler.NewDashboardHandler(postgresql.NewDashboardRepo(db))

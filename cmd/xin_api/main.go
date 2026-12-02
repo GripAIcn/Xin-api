@@ -44,9 +44,10 @@ func main() {
 	// 5.1 渠道指标聚合：启动回填最近 7 天，之后每 60 秒增量重算
 	metricRepo := postgresql.NewChannelMetricRepo(db)
 	metricAggregator := service.NewChannelMetricAggregator(metricRepo)
-	metricCtx, cancelMetrics := context.WithCancel(context.Background())
-	defer cancelMetrics()
-	go metricAggregator.Run(metricCtx)
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	defer cancelWorkers()
+	go metricAggregator.Run(workerCtx)
+	go postgresql.RunSettlementRecovery(workerCtx, db, rdb)
 
 	// 6. 构建无状态控制面 Engine
 	//gin.SetMode(gin.ReleaseMode) // 生产环境切换为 Release 模式以榨干 Gin 的性能
@@ -135,7 +136,7 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	log.Println("[CONTROL-PLANE] Shutting down server safely...")
-	cancelMetrics() // 停止渠道指标聚合协程
+	cancelWorkers() // 待结算任务已持久化，下次启动会继续处理
 
 	// 给未能处理完的请求 5 秒的宽限撤退时间 (Context Timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

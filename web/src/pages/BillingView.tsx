@@ -1,4 +1,4 @@
-import { resolveRange, type RangeKey } from '@/lib/billing-range'
+import { resolveRange, RANGE_OPTIONS, type RangeKey } from '@/lib/time-range'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
@@ -33,7 +33,7 @@ import {
 import { formatDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth'
-import { useBillingStore } from '@/stores/billing'
+import { useBillingStore, type BillingQuery } from '@/stores/billing'
 import type { BillingLogItem, BillingLogQuery, BillingLogSource } from '@/types/api'
 
 // 类型中文映射（与后端 source 枚举一致）
@@ -75,15 +75,6 @@ const toOptionalNumber = (value: string): number | undefined => {
   const num = Number(trimmed)
   return Number.isFinite(num) ? num : undefined
 }
-
-const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
-  { value: 'today', label: '当天' },
-  { value: '1d', label: '1天' },
-  { value: '7d', label: '7天' },
-  { value: 'week', label: '本周' },
-  { value: '30d', label: '30天' },
-  { value: 'month', label: '本月' },
-]
 
 const dash = (value: string | number | null | undefined): ReactNode =>
   value === undefined || value === null || value === '' ? '-' : String(value)
@@ -276,9 +267,6 @@ export default function BillingView() {
   const pageSize = useBillingStore((s) => s.pageSize)
   const loading = useBillingStore((s) => s.loading)
   const fetchList = useBillingStore((s) => s.fetchList)
-  const setFilter = useBillingStore((s) => s.setFilter)
-  const setPage = useBillingStore((s) => s.setPage)
-  const setPageSize = useBillingStore((s) => s.setPageSize)
   const isAdmin = useAuthStore((s) => s.isAdmin)
 
   // 筛选栏本地态（点击「查询」时才写入 store）
@@ -295,11 +283,10 @@ export default function BillingView() {
   const columnCount = isAdmin ? 9 : 8
 
   useEffect(() => {
-    setFilter(resolveRange('today'))
-    void fetchList().catch((e) => {
+    void fetchList({ filters: resolveRange('today') }).catch((e) => {
       toast.error((e as Error)?.message || '加载账单列表失败')
     })
-  }, [fetchList, setFilter])
+  }, [fetchList])
 
   const buildFilters = (): BillingLogQuery => {
     const range = resolveRange(rangeKey)
@@ -313,10 +300,9 @@ export default function BillingView() {
     }
   }
 
-  const handleSearch = async () => {
-    setFilter(buildFilters())
+  const load = async (query: BillingQuery) => {
     try {
-      await fetchList()
+      await fetchList(query)
     } catch (e) {
       toast.error((e as Error)?.message || '加载账单列表失败')
     }
@@ -328,41 +314,7 @@ export default function BillingView() {
     setModel('')
     setRequestId('')
     setRangeKey('today')
-    setFilter(resolveRange('today'))
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载账单列表失败')
-    }
-  }
-
-  const handlePrev = async () => {
-    if (page <= 1) return
-    setPage(page - 1)
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载账单列表失败')
-    }
-  }
-
-  const handleNext = async () => {
-    if (page >= totalPages) return
-    setPage(page + 1)
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载账单列表失败')
-    }
-  }
-
-  const handlePageSizeChange = async (value: string) => {
-    setPageSize(Number(value))
-    try {
-      await fetchList()
-    } catch (e) {
-      toast.error((e as Error)?.message || '加载账单列表失败')
-    }
+    await load({ filters: resolveRange('today') })
   }
 
   const openDetail = (row: BillingLogItem) => {
@@ -444,7 +396,7 @@ export default function BillingView() {
             </Field>
 
             <div className="flex items-center gap-2">
-              <Button onClick={() => void handleSearch()} disabled={loading}>
+              <Button onClick={() => void load({ filters: buildFilters() })} disabled={loading}>
                 <Search />
                 查询
               </Button>
@@ -553,8 +505,9 @@ export default function BillingView() {
           <div className="flex items-center gap-2">
             <span className="text-sm text-muted-foreground">每页</span>
             <Select
+              disabled={loading}
               value={String(pageSize)}
-              onValueChange={(v) => void handlePageSizeChange(v)}
+              onValueChange={(v) => void load({ pageSize: Number(v) })}
             >
               <SelectTrigger className="w-20" size="sm">
                 <SelectValue />
@@ -573,7 +526,7 @@ export default function BillingView() {
               variant="outline"
               size="sm"
               disabled={loading || page <= 1}
-              onClick={() => void handlePrev()}
+              onClick={() => void load({ page: page - 1 })}
             >
               上一页
             </Button>
@@ -581,7 +534,7 @@ export default function BillingView() {
               variant="outline"
               size="sm"
               disabled={loading || page >= totalPages}
-              onClick={() => void handleNext()}
+              onClick={() => void load({ page: page + 1 })}
             >
               下一页
             </Button>

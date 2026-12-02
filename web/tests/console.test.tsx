@@ -4,10 +4,11 @@ import { beforeEach, test } from 'node:test'
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { renderToStaticMarkup } from 'react-dom/server'
 import DashboardTrendChart from '../src/components/DashboardTrendChart'
-import { resolveRange } from '../src/lib/billing-range'
+import { resolveRange } from '../src/lib/time-range'
 import apiClient from '../src/lib/api-client'
 import { useAuthStore } from '../src/stores/auth'
 import { useBillingStore } from '../src/stores/billing'
+import { useLogsStore } from '../src/stores/logs'
 
 const values = new Map<string, string>()
 const redirects: string[] = []
@@ -108,14 +109,12 @@ test('当天账单从本地零点开始，重置清掉旧筛选并回到第一�
   assert.equal(range.start_time, new Date(2026, 11, 2, 0, 0).toISOString())
   assert.equal(range.end_time, now.toISOString())
   const store = useBillingStore.getState()
-  store.setFilter({ model: 'previous' })
-  store.setPage(3)
-  store.setFilter(range)
+  useBillingStore.setState({ filters: { model: 'previous' }, page: 3 })
   apiClient.defaults.adapter = async (config) => {
     assert.deepEqual(config.params, { ...range, page: 1, page_size: 20 })
     return response(config, 20000, { list: [], total: 0, page: 1, page_size: 20 })
   }
-  await store.fetchList()
+  await store.fetchList({ filters: range })
 })
 
 test('趋势图使用 CSS 像素刻度，提供可通过键盘和触摸切换的时间点', () => {
@@ -147,11 +146,64 @@ test('旧账单查询晚于新查询返回时保留新结果', async () => {
     return response(config, 20000, { list: [{ id }], total: 1, page: 1, page_size: 20 })
   }
   const store = useBillingStore.getState()
-  store.setFilter({ model: 'old' })
-  const oldRequest = store.fetchList()
-  store.setFilter(resolveRange('today'))
-  await store.fetchList()
+  const oldRequest = store.fetchList({ filters: { model: 'old' } })
+  await store.fetchList({ filters: resolveRange('today') })
   finishOld()
   await oldRequest
   assert.equal(useBillingStore.getState().list[0]?.id, 42)
+})
+
+test('账单翻页和切换每页条数失败时保留成功查询的页码、行和筛选', async () => {
+  const { fetchList } = useBillingStore.getState()
+  apiClient.defaults.adapter = async (config) =>
+    response(config, 20000, { list: [{ id: 11 }], total: 25, page: 1, page_size: 20 })
+  await fetchList({ filters: { model: 'ModelA' } })
+  const success = useBillingStore.getState()
+  apiClient.defaults.adapter = async (config) => {
+    throw new AxiosError('service unavailable', 'ERR_BAD_RESPONSE', config, null, response(config, 50001, null, 503))
+  }
+  for (const query of [{ page: 2 }, { pageSize: 50 }, { filters: { model: 'ModelB' } }]) {
+    await assert.rejects(fetchList(query))
+    const state = useBillingStore.getState()
+    assert.equal(state.page, 1)
+    assert.equal(state.pageSize, 20)
+    assert.equal(state.total, 25)
+    assert.deepEqual(state.filters, { model: 'ModelA' })
+    assert.deepEqual(state.list, success.list)
+    assert.ok(state.error)
+  }
+  apiClient.defaults.adapter = async (config) => {
+    assert.deepEqual(config.params, { model: 'ModelA', page: 2, page_size: 20 })
+    return response(config, 20000, { list: [{ id: 22 }], total: 25, page: 2, page_size: 20 })
+  }
+  await fetchList({ page: 2 })
+  assert.equal(useBillingStore.getState().page, 2)
+  assert.equal(useBillingStore.getState().list[0]?.id, 22)
+})
+
+test('日志筛选使用浏览器所在时区的日历边界，并发送带时区的时间', async (t) => {
+  const previousTZ = process.env.TZ
+  t.after(() => {
+    if (previousTZ === undefined) delete process.env.TZ
+    else process.env.TZ = previousTZ
+  })
+  process.env.TZ = 'Asia/Shanghai'
+  const now = new Date('2026-12-02T04:34:56.987Z')
+  const store = useLogsStore.getState()
+  for (const [range, start] of [
+    ['today', '2026-12-01T16:00:00.000Z'],
+    ['week', '2026-11-29T16:00:00.000Z'],
+    ['month', '2026-11-30T16:00:00.000Z'],
+  ] as const) {
+    store.setFilter(resolveRange(range, now))
+    apiClient.defaults.adapter = async (config) => {
+      assert.equal(config.params.start_time, start)
+      assert.equal(config.params.end_time, '2026-12-02T04:34:56.987Z')
+      return response(config, 20000, { list: [], total: 0, page: 1, page_size: 20 })
+    }
+    await store.fetchList()
+  }
+  process.env.TZ = 'America/New_York'
+  const afterClockChange = new Date('2026-03-08T15:00:00Z')
+  assert.equal(resolveRange('today', afterClockChange).start_time, '2026-03-08T05:00:00.000Z')
 })

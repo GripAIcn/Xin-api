@@ -227,6 +227,9 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 	if err := json.Unmarshal(payload, &resp); err != nil {
 		return nil, nil
 	}
+	if e := resp.Error; e != nil {
+		return nil, newStreamError(e.Code, e.Status, e.Message)
+	}
 	if len(resp.Candidates) == 0 {
 		return nil, nil
 	}
@@ -361,6 +364,11 @@ func geminiUsage(m geminiUsageMetadata) map[string]any {
 
 // geminiResponse Gemini generateContent 响应（流式事件块复用同一结构）
 type geminiResponse struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	} `json:"error"`
 	Candidates    []geminiCandidate   `json:"candidates"`
 	UsageMetadata geminiUsageMetadata `json:"usageMetadata"`
 	ModelVersion  string              `json:"modelVersion"`

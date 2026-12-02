@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -13,6 +14,28 @@ type UpstreamRequest struct {
 	Endpoint string            // 上游 API 路径（相对渠道 BaseURL），如 /v1/chat/completions
 	Body     []byte            // 已完成协议转换的请求体
 	Headers  map[string]string // 需附加的请求头（含鉴权头）
+}
+
+// StreamError 是供应商在 HTTP 200 的事件流中报告的请求失败。
+type StreamError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *StreamError) Error() string { return e.Code + ": " + e.Message }
+
+func newStreamError(status int, code, message string) *StreamError {
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	if code == "" || len(code) > 64 {
+		code = "upstream_error"
+	}
+	if message == "" {
+		message = code
+	}
+	return &StreamError{Status: status, Code: code, Message: message}
 }
 
 // ProviderAdapter 上游供应商适配器接口

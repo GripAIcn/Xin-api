@@ -32,9 +32,10 @@ func (fakeAdapter) UpstreamModelsRequest(string) *adapter.UpstreamRequest { retu
 // fakeEncoder 模拟 chat 入站协议：恒等编码 + SSE 注释保活
 type fakeEncoder struct{ keepalive []byte }
 
-func (e fakeEncoder) EncodeResponse(b []byte) ([]byte, error)    { return b, nil }
-func (e fakeEncoder) EncodeStreamChunk(b []byte) ([]byte, error) { return b, nil }
-func (e fakeEncoder) KeepaliveEvent() []byte                     { return e.keepalive }
+func (e fakeEncoder) EncodeResponse(b []byte) ([]byte, error)      { return b, nil }
+func (e fakeEncoder) EncodeStreamChunk(b []byte) ([]byte, error)   { return b, nil }
+func (e fakeEncoder) KeepaliveEvent() []byte                       { return e.keepalive }
+func (e fakeEncoder) EncodeStreamError(int, string, string) []byte { return nil }
 
 var pingEncoder = fakeEncoder{keepalive: []byte(": ping\n\n")}
 
@@ -140,6 +141,7 @@ func TestForwardStreamKeepaliveDisabled(t *testing.T) {
 		w.(http.Flusher).Flush()
 		time.Sleep(150 * time.Millisecond)
 		_, _ = w.Write([]byte(dataChunk("hi")))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer srv.Close()
 
@@ -163,6 +165,7 @@ func TestForwardStreamUpstreamCommentNotForwarded(t *testing.T) {
 		w.(http.Flusher).Flush()
 		time.Sleep(100 * time.Millisecond)
 		_, _ = w.Write([]byte(dataChunk("hi")))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer srv.Close()
 

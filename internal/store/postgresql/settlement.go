@@ -1,0 +1,188 @@
+package postgresql
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"Xin-api/internal/model"
+)
+
+type settlementSnapshot struct {
+	Log     model.RequestLog
+	Billing model.BillingRecord
+	Payload *model.RequestPayload
+}
+
+// CreateWithBilling 在任何可能被余额行锁阻塞的操作之前单独提交快照。
+// 快照以请求 ID 去重，多个服务实例和重启后的恢复任务共用同一入账事务。
+func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog, bill *model.BillingRecord, payload *model.RequestPayload) error {
+	now := time.Now()
+	snapshot := settlementSnapshot{Log: *entry, Billing: *bill, Payload: payload}
+	if snapshot.Log.CreatedAt.IsZero() {
+		snapshot.Log.CreatedAt = now
+	}
+	if snapshot.Billing.CreatedAt.IsZero() {
+		snapshot.Billing.CreatedAt = snapshot.Log.CreatedAt
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	job := model.PendingSettlement{RequestID: entry.RequestID, Snapshot: data}
+	if err := r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
+		return r.backup.store(ctx, &snapshot, err)
+	}
+
+	settled, err := r.applySettlement(ctx, job.RequestID, clause.Locking{Strength: "UPDATE"})
+	if err != nil {
+		return fmt.Errorf("settlement queued for retry: %w", err)
+	}
+	if settled == nil {
+		// 恢复任务可能刚好在前台入队后完成扣款并删除了任务。
+		settled = &snapshot
+		if err := readSettled(r.db.WithContext(ctx), settled); err != nil {
+			return err
+		}
+	}
+	if settled.Billing.UserID != bill.UserID || settled.Billing.Model != bill.Model {
+		return errors.New("settlement request ID belongs to another model or user")
+	}
+	*entry, *bill = settled.Log, settled.Billing
+	return nil
+}
+
+func readSettled(tx *gorm.DB, snapshot *settlementSnapshot) error {
+	var entry model.RequestLog
+	if err := tx.Where("request_id = ? AND log_type = ? AND user_id = ? AND model = ?",
+		snapshot.Log.RequestID, model.LogTypeConsumption, snapshot.Billing.UserID, snapshot.Billing.Model).Take(&entry).Error; err != nil {
+		return err
+	}
+	var bill model.BillingRecord
+	if err := tx.Where("request_id = ? AND user_id = ?", entry.RequestID, snapshot.Billing.UserID).Take(&bill).Error; err != nil {
+		return err
+	}
+	snapshot.Log, snapshot.Billing = entry, bill
+	return nil
+}
+
+func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock clause.Locking) (*settlementSnapshot, error) {
+	var settled *settlementSnapshot
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var job model.PendingSettlement
+		err := tx.Clauses(rowLock).Where("request_id = ?", requestID).Take(&job).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var snapshot settlementSnapshot
+		if err := json.Unmarshal(job.Snapshot, &snapshot); err != nil {
+			return err
+		}
+		insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "request_id"}}, DoNothing: true}).Create(&snapshot.Log)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected == 0 {
+			// 包括引入待结算表前已经完成的请求。
+			if err := readSettled(tx, &snapshot); err != nil {
+				return err
+			}
+		} else if err := debitUser(tx, &snapshot.Billing, rowLock); err != nil {
+			return err
+		}
+		if payload := snapshot.Payload; payload != nil {
+			payload.CreatedAt = snapshot.Log.CreatedAt
+			// 原文为可选诊断数据，写入失败不能撤销已核算的消费。
+			if err := tx.Transaction(func(savepoint *gorm.DB) error {
+				return (&logRepo{db: savepoint}).CreatePayload(ctx, payload)
+			}); err != nil {
+				log.Printf("[billing] write request payload %s: %v", requestID, err)
+			}
+		}
+		settled = &snapshot
+		return tx.Delete(&job).Error
+	})
+	return settled, err
+}
+
+func debitUser(tx *gorm.DB, bill *model.BillingRecord, rowLock clause.Locking) error {
+	if bill.SettleCurrency == "" {
+		bill.SettleCurrency = model.CurrencyCNY
+	}
+	var user model.User
+	if err := tx.Clauses(rowLock).
+		Select("id", "balance").First(&user, bill.UserID).Error; err != nil {
+		return err
+	}
+	before := user.Balance
+	bill.BalanceBefore = &before
+	after := before
+	if bill.Status != model.BillingStatusFailed {
+		// 允许扣成负数；按余额列能表示的精度统一取整，再计算前后余额。
+		bill.SettleCost = model.NewMoney(bill.SettleCost.Round(8))
+		after = model.NewMoney(before.Sub(bill.SettleCost.Decimal))
+		if err := tx.Model(&user).Update("balance", after).Error; err != nil {
+			return err
+		}
+	}
+	bill.BalanceAfter = &after
+	return tx.Create(bill).Error
+}
+
+// RunSettlementRecovery 启动时立即恢复已持久化的请求，之后定期重试。
+// 按主键游标遍历，每笔单独限时，持续被锁的账户不会挡住其他账户。
+func RunSettlementRecovery(ctx context.Context, db *gorm.DB, rdb *redis.Client) {
+	repo := &logRepo{db: db, backup: newSettlementBackup(rdb)}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := repo.backup.restore(ctx, db); err != nil && ctx.Err() == nil {
+			log.Printf("[billing] transfer Redis settlements to PostgreSQL: %v", err)
+		}
+		if err := repo.retrySettlements(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[billing] list pending settlements: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *logRepo) retrySettlements(ctx context.Context) error {
+	const batchSize = 100
+	cursor := ""
+	for {
+		var ids []string
+		if err := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
+			Where("request_id > ?", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err := r.applySettlement(attempt, id, clause.Locking{Strength: "UPDATE", Options: "NOWAIT"})
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("[billing] retry settlement %s: %v", id, err)
+			}
+		}
+		if len(ids) < batchSize {
+			return nil
+		}
+		cursor = ids[len(ids)-1]
+	}
+}

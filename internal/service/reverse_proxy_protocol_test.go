@@ -111,7 +111,30 @@ func TestForwardStreamUpstreamDisconnectPreservesUsage(t *testing.T) {
 	ctx, _ := newTestContext()
 	proxy := NewStreamProxy(time.Second, 0, time.Second)
 	res, err := proxy.forwardStream(ctx, first, fakeAdapter{}, "test", pingEncoder, false)
-	if err != nil || !res.IsCancelled || res.CancelledBy != "upstream" || !errors.Is(res.StreamReadErr, io.ErrUnexpectedEOF) || res.OutputTokens != 8 {
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !res.IsCancelled || res.CancelledBy != "upstream" || !errors.Is(res.StreamErr, io.ErrUnexpectedEOF) || res.OutputTokens != 8 {
 		t.Fatalf("result=%+v err=%v", res, err)
+	}
+}
+
+func TestStreamFailureEncodedInClientProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, failure, marker string
+		newAdapter                      adapter.AdapterFactory
+	}{
+		{"OpenAI to Responses", inbound.ProtocolResponses, `{"error":{"code":"provider_error","message":"provider unavailable"}}`, "event: error\n", adapter.NewOpenAIAdapter},
+		{"Gemini to Chat", inbound.ProtocolChat, `{"error":{"code":503,"status":"UNAVAILABLE","message":"provider unavailable"}}`, `"code":"UNAVAILABLE"`, adapter.NewGeminiAdapter},
+		{"Anthropic to Gemini", inbound.ProtocolGemini, `{"type":"error","error":{"type":"api_error","message":"provider unavailable"}}`, `"status":"INTERNAL"`, adapter.NewAnthropicAdapter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, w := newTestContext()
+			p := NewStreamProxy(time.Second, 0, time.Second)
+			stream := streamResponse(tc.failure)
+			res, err := p.forwardStream(ctx, stream, tc.newAdapter(), "m", inbound.NewRegistry().New(tc.protocol), true)
+			body := w.Body.String()
+			if err == nil || !res.IsCancelled || res.CancelledBy != "upstream" || !isChannelFailure(err) ||
+				!strings.Contains(body, tc.marker) || strings.Count(body, "provider unavailable") != 1 || string(res.ResponseBody) != body {
+				t.Fatalf("err=%v result=%+v body=%s", err, res, body)
+			}
+		})
 	}
 }

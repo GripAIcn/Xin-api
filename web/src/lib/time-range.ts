@@ -1,5 +1,14 @@
 export type RangeKey = 'today' | '1d' | '7d' | 'week' | '30d' | 'month'
 
+export const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
+  { value: 'today', label: '当天' },
+  { value: '1d', label: '1天' },
+  { value: '7d', label: '7天' },
+  { value: 'week', label: '本周' },
+  { value: '30d', label: '30天' },
+  { value: 'month', label: '本月' },
+]
+
 export function resolveRange(key: RangeKey, now = new Date()) {
   const start = new Date(now)
   switch (key) {

@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"Xin-api/internal/model"
+	"Xin-api/internal/testutil"
 	"Xin-api/internal/requestctx"
 )
 
@@ -80,7 +81,7 @@ func TestRechargeTransaction(t *testing.T) {
 }
 
 func TestPostgresConcurrentRecharge(t *testing.T) {
-	db := newIsolatedPostgres(t)
+	db := testutil.NewIsolatedPostgres(t)
 	if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}); err != nil {
 		t.Fatal(err)
 	}

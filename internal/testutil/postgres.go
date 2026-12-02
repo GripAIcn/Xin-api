@@ -1,4 +1,4 @@
-package postgresql
+package testutil
 
 import (
 	"os"
@@ -12,8 +12,8 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// newIsolatedPostgres 为单个测试提供独立的 schema，所需模型由调用方迁移。
-func newIsolatedPostgres(t *testing.T) *gorm.DB {
+// NewIsolatedPostgres 为单个测试提供独立的 schema，所需模型由调用方迁移。
+func NewIsolatedPostgres(t *testing.T) *gorm.DB {
 	t.Helper()
 	dsn := os.Getenv("XIN_TEST_POSTGRES_DSN")
 	if dsn == "" {

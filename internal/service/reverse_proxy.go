@@ -31,6 +31,7 @@ type StreamProxy struct {
 type ResponseEncoder interface {
 	EncodeResponse(openAIResponse []byte) ([]byte, error)
 	EncodeStreamChunk(openAISSESChunk []byte) ([]byte, error)
+	EncodeStreamError(status int, code, message string) []byte
 	// KeepaliveEvent 流式空闲保活事件（SSE 注释或协议原生 ping）；nil 表示该协议不发送
 	KeepaliveEvent() []byte
 }
@@ -51,8 +52,9 @@ type ForwardResult struct {
 	IsStream            bool
 	IsCancelled         bool
 	CancelledBy         string // "client" 或 "upstream"
-	StreamReadErr       error  // 上游断流按渠道故障统计，已收到的用量仍参与结算
+	StreamErr           error  // 流失败原因；已收到的用量仍可独立结算
 	ResponseBody        []byte // 转换后写回客户端的响应原文（仅在开启采集时填充）
+	streamDone          bool   // 适配器把各协议的正常结束统一转换为 [DONE]
 }
 
 // maxCapturedResponseBytes 单次请求最多保留的响应原文字节数，避免流式响应无限膨胀
@@ -260,8 +262,12 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 	var firstChunkWritten bool
 	var writeAborted bool
 	var streamErr error
-	var idleTimeoutHit bool
 	var captured bytes.Buffer
+	capture := func(event []byte) {
+		if captureResponseBody && captured.Len() < maxCapturedResponseBytes {
+			captured.Write(event[:min(len(event), maxCapturedResponseBytes-captured.Len())])
+		}
+	}
 	lastWriteAt := start
 
 	disconnected := c.Stream(func(w io.Writer) bool {
@@ -286,7 +292,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			lastWriteAt = time.Now()
 			return true
 		case <-idleCh:
-			idleTimeoutHit = true
+			streamErr = &ErrUpstreamTimeout{Stage: "stream_idle", Err: context.DeadlineExceeded}
 			return false
 		}
 
@@ -306,10 +312,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 					firstChunkWritten = true
 					result.TTFTMs = time.Since(start).Milliseconds()
 				}
-				if captureResponseBody && captured.Len() < maxCapturedResponseBytes {
-					remaining := maxCapturedResponseBytes - captured.Len()
-					captured.Write(encoded[:min(len(encoded), remaining)])
-				}
+				capture(encoded)
 				if _, err := w.Write(encoded); err != nil {
 					writeAborted = true
 					return false
@@ -317,33 +320,51 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 				lastWriteAt = time.Now()
 			}
 		}
-		if ev.err != nil && ev.err != io.EOF {
-			result.StreamReadErr = ev.err
+		if result.streamDone {
+			return false
+		}
+		if ev.err == io.EOF {
+			streamErr = io.ErrUnexpectedEOF
+		} else if ev.err != nil {
+			streamErr = ev.err
 		}
 		return ev.err == nil
 	})
 
 	result.LatencyMs = time.Since(start).Milliseconds()
-	if captureResponseBody && captured.Len() > 0 {
-		result.ResponseBody = captured.Bytes()
-	}
-
 	switch {
 	case c.Request.Context().Err() != nil, disconnected, writeAborted:
 		result.IsCancelled = true
 		result.CancelledBy = model.CancelledByClient
 		// 保留已收到的用量供结算；客户端取消不属于渠道故障。
-		return result, nil
-	case streamErr != nil, idleTimeoutHit, result.StreamReadErr != nil:
+	case streamErr != nil:
 		result.IsCancelled = true
 		result.CancelledBy = model.CancelledByUpstream
-		if idleTimeoutHit {
-			return result, &ErrUpstreamTimeout{Stage: "stream_idle", Err: context.DeadlineExceeded}
+		result.StreamErr = streamErr
+		if encoder != nil {
+			status, code, message := StreamErrorDetails(streamErr)
+			event := encoder.EncodeStreamError(status, code, message)
+			capture(event)
+			_, _ = c.Writer.Write(event)
+			c.Writer.Flush()
 		}
-		// 上游响应体读取中断时仍保留已读到的部分用量供结算。
-		return result, streamErr
 	}
-	return result, nil
+	result.ResponseBody = captured.Bytes()
+	return result, result.StreamErr
+}
+
+// StreamErrorDetails 统一流式终止事件与请求日志的错误归因。
+func StreamErrorDetails(err error) (int, string, string) {
+	var event *adapter.StreamError
+	var timeout *ErrUpstreamTimeout
+	switch {
+	case errors.As(err, &event):
+		return event.Status, event.Code, event.Message
+	case errors.As(err, &timeout):
+		return http.StatusGatewayTimeout, "upstream_timeout", "Upstream stream timed out"
+	default:
+		return http.StatusBadGateway, "stream_interrupted", "Upstream stream was interrupted"
+	}
 }
 
 // encodeStreamEvents 适配器的一次转换可产出多个独立事件（如 finish + usage 或 [DONE]）。
@@ -364,7 +385,11 @@ func encodeStreamEvents(batch []byte, encoder ResponseEncoder, result *ForwardRe
 		if len(payload) == 0 {
 			continue
 		}
-		result.mergeMeta(parseOpenAIMeta(payload), true)
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			result.streamDone = true
+		} else {
+			result.mergeMeta(parseOpenAIMeta(payload), true)
+		}
 		if encoder != nil {
 			encoded, err := encoder.EncodeStreamChunk(event)
 			if err != nil {

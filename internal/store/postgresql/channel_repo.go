@@ -132,7 +132,7 @@ func (r *channelRepo) ListAll(ctx context.Context) ([]model.Channel, error) {
 }
 
 // ListActiveByModel 根据模型选出支持该模型的可用渠道
-// 模型支持关系由 models 表（渠道 × 模型）行式表达；无精确匹配时回退全部可用渠道。
+// 模型支持关系由 models 表（渠道 × 模型）行式表达，按对外模型名精确匹配。
 func (r *channelRepo) ListActiveByModel(ctx context.Context, modelName string) ([]model.Channel, error) {
 	var channels []model.Channel
 	err := r.db.WithContext(ctx).

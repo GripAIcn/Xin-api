@@ -158,6 +158,10 @@ func (c *geminiCodec) KeepaliveEvent() []byte {
 	return []byte(": ping\n\n")
 }
 
+func (c *geminiCodec) EncodeStreamError(status int, _ string, message string) []byte {
+	return sseEvent("", geminiErrorBody(status, message))
+}
+
 // geminiContent Gemini contents 单条消息
 type geminiContent struct {
 	Role  string       `json:"role"`

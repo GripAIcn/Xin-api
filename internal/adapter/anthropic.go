@@ -319,8 +319,12 @@ func (a *anthropicAdapter) ConvertStreamChunk(chunk []byte, externalModel string
 	}
 
 	var ev struct {
-		Type    string `json:"type"`
-		Index   int    `json:"index"`
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Index   int `json:"index"`
 		Message struct {
 			ID    string                `json:"id"`
 			Usage *anthropicStreamUsage `json:"usage"`
@@ -393,6 +397,8 @@ func (a *anthropicAdapter) ConvertStreamChunk(chunk []byte, externalModel string
 	}
 
 	switch ev.Type {
+	case "error":
+		return nil, newStreamError(anthropicStreamErrorStatuses[ev.Error.Type], ev.Error.Type, ev.Error.Message)
 	case "message_start":
 		// 输入侧用量（含缓存读写）在 message_start 下发，提前合并供首块与最终块使用
 		a.mergeStreamUsage(ev.Message.Usage)
@@ -458,6 +464,12 @@ func (a *anthropicAdapter) ConvertStreamChunk(chunk []byte, externalModel string
 		// ping / content_block_stop / message_start 以外的其它事件无需下发
 		return nil, nil
 	}
+}
+
+var anthropicStreamErrorStatuses = map[string]int{
+	"invalid_request_error": 400, "authentication_error": 401, "billing_error": 402,
+	"permission_error": 403, "not_found_error": 404, "request_too_large": 413,
+	"rate_limit_error": 429, "api_error": 500, "overloaded_error": 529,
 }
 
 // anthropicStreamUsage Anthropic 流式事件中的 usage 负载（message_start.message.usage 与 message_delta.usage 同构）

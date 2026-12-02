@@ -184,13 +184,17 @@ func (h *ChatHandler) saveLog(ctx context.Context, log *model.RequestLog, reques
 		logger.Error(ctx, "write request log failed: %v", err)
 		return
 	}
-	h.savePayload(ctx, log, requestBody, responseBody)
+	if payload := h.requestPayload(log, requestBody, responseBody); payload != nil {
+		if err := h.logRepo.CreatePayload(ctx, payload); err != nil {
+			logger.Error(ctx, "write request payload failed: %v", err)
+		}
+	}
 }
 
-// savePayload 按开关写入 request_payloads；created_at 与父行 request_logs 保持一致
-func (h *ChatHandler) savePayload(ctx context.Context, log *model.RequestLog, requestBody, responseBody []byte) {
-	if h.logRepo == nil || (!h.logRequestBody && !h.logResponseBody) {
-		return
+// requestPayload 仅按开关保留请求/响应原文。
+func (h *ChatHandler) requestPayload(log *model.RequestLog, requestBody, responseBody []byte) *model.RequestPayload {
+	if !h.logRequestBody && !h.logResponseBody {
+		return nil
 	}
 	payload := &model.RequestPayload{
 		RequestID: log.RequestID,
@@ -205,11 +209,9 @@ func (h *ChatHandler) savePayload(ctx context.Context, log *model.RequestLog, re
 		payload.ResponseBody = &body
 	}
 	if payload.RequestBody == nil && payload.ResponseBody == nil {
-		return
+		return nil
 	}
-	if err := h.logRepo.CreatePayload(ctx, payload); err != nil {
-		logger.Error(ctx, "write request payload failed: %v", err)
-	}
+	return payload
 }
 
 // writeErrorLog 组装并写入一条错误请求日志（本地错误分支复用）
@@ -470,6 +472,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		upstreamModel string
 		upReq         *adapter.UpstreamRequest
 		price         *model.PriceSnapshot
+		exchangeRate  *model.Money
 		res           *service.ForwardResult
 		proxyErr      error
 		maxAttempts   int
@@ -525,7 +528,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		}
 
 		// 先确定本次尝试的价格，跨渠道重试时使用新渠道的快照。
-		price, err = h.logRepo.ResolvePrice(ctx, selected.ID, modelName)
+		price, exchangeRate, err = h.resolveCharge(ctx, selected.ID, modelName, user.Currency)
 		if err != nil {
 			h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
 				model.LogTypeError, model.ErrorStageLocal, "price_unavailable", err.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
@@ -541,11 +544,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			selected.Name, selected.ID, adpt.Name())
 		res, proxyErr = h.proxy.Forward(c, selected, upReq, adpt, modelName, codec, h.logResponseBody)
 		if ctx.Err() == nil && (res == nil || res.CancelledBy != model.CancelledByClient) {
-			channelErr := proxyErr
-			if channelErr == nil && res != nil {
-				channelErr = res.StreamReadErr
-			}
-			h.breaker.Record(ctx, selected.ID, channelErr)
+			h.breaker.Record(ctx, selected.ID, proxyErr)
 		}
 
 		if proxyErr == nil {
@@ -577,8 +576,13 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 
 	if proxyErr != nil {
 		logger.Error(ctx, "service to channel %s failed: %v", selected.Name, proxyErr)
-		h.writeForwardErrorLog(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, isStream,
-			startedAt, selected, route, retryChannels, res, proxyErr, rawBody)
+		if res != nil && res.StreamErr != nil && (res.HasUsage || res.OutputTokens > 0) {
+			h.settleUsage(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID,
+				clientIP, startedAt, rawBody, selected, route, retryChannels, user, price, exchangeRate, res)
+		} else {
+			h.writeForwardErrorLog(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, isStream,
+				startedAt, selected, route, retryChannels, res, proxyErr, rawBody)
+		}
 		// Forward 不再向客户端写出错误响应；此处按入站协议编码后统一回写（已写出则跳过）
 		if !c.Writer.Written() {
 			var ue *service.UpstreamError
@@ -605,7 +609,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	}
 
 	// 10. 成功：组装请求日志与计费流水并落库
-	h.settleSuccess(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, startedAt, rawBody, selected, route, retryChannels, user, price, res)
+	h.settleUsage(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, startedAt, rawBody, selected, route, retryChannels, user, price, exchangeRate, res)
 }
 
 // writeForwardErrorLog 转发失败后落一条错误日志（区分上游错误 / 本地失败）
@@ -659,6 +663,11 @@ func (h *ChatHandler) writeForwardErrorLog(
 	// res 可能为 nil（构造失败等）；非空时补齐延迟与流式信息
 	if res != nil {
 		log.IsStream = res.IsStream
+		log.IsCancelled = res.IsCancelled
+		if res.StreamErr != nil {
+			log.CancelledBy = strPtr(res.CancelledBy)
+			applyStreamFailure(log, res.StreamErr)
+		}
 		if res.LatencyMs > 0 {
 			log.LatencyMs = i64Ptr(res.LatencyMs)
 		}
@@ -695,8 +704,49 @@ func (h *ChatHandler) writeForwardErrorLog(
 	h.saveLog(ctx, log, requestBody, responseBody)
 }
 
-// settleSuccess 成功转发后组装日志 + 计费流水并在同一事务内落库
-func (h *ChatHandler) settleSuccess(
+func applyStreamFailure(log *model.RequestLog, err error) {
+	status, code, _ := service.StreamErrorDetails(err)
+	log.Status = model.LogStatusError
+	log.StatusCode = i32Ptr(status)
+	log.ErrorStage = strPtr(model.ErrorStageUpstream)
+	log.ErrorType = strPtr("upstream_error")
+	if code == "upstream_timeout" {
+		log.ErrorType = strPtr("timeout")
+	}
+	log.ErrorCode = strPtr(code)
+	log.ErrorMessage = strPtr(err.Error())
+}
+
+// chargeCurrency 历史价格未记录币种时沿用账户币种，二者均为空时使用 USD。
+func chargeCurrency(price *model.PriceSnapshot, userCurrency string) string {
+	if price != nil && price.Currency != "" {
+		return price.Currency
+	}
+	if userCurrency != "" {
+		return userCurrency
+	}
+	return model.CurrencyUSD
+}
+
+// resolveCharge 先取得本次尝试的单价和结算汇率，上游产生用量后即可直接记录结算快照。
+func (h *ChatHandler) resolveCharge(ctx context.Context, channelID int64, modelName, userCurrency string) (*model.PriceSnapshot, *model.Money, error) {
+	price, err := h.logRepo.ResolvePrice(ctx, channelID, modelName)
+	currency := chargeCurrency(price, userCurrency)
+	if err != nil || price == nil || strings.EqualFold(currency, model.CurrencyCNY) {
+		return price, nil, err
+	}
+	rate, err := h.exchangeRateRepo.Get(ctx, currency, model.CurrencyCNY)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rate == nil || !rate.Rate.IsPositive() {
+		return nil, nil, fmt.Errorf("missing %s to CNY settlement rate", currency)
+	}
+	return price, &rate.Rate, nil
+}
+
+// settleUsage 保存实际用量及费用快照，包含失败流在中断前产生的用量。
+func (h *ChatHandler) settleUsage(
 	ctx context.Context,
 	requestID, modelName, upstreamModel, protocol string,
 	userID, apiKeyID int64,
@@ -708,11 +758,9 @@ func (h *ChatHandler) settleSuccess(
 	retryChannels []int64,
 	user *model.User,
 	price *model.PriceSnapshot,
+	exchangeRate *model.Money,
 	res *service.ForwardResult,
 ) {
-	// 上游已产生用量；即使客户端离开，仍用独立的有限时长完成结算。
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	completedAt := time.Now()
 
 	// tokens 快照
@@ -724,15 +772,12 @@ func (h *ChatHandler) settleSuccess(
 
 	// 用量来源：上游未返回 usage 时按 body 粗略估算输入
 	usageSource := model.UsageSourceUpstream
-	if !res.HasUsage {
+	if !res.HasUsage && res.StreamErr == nil {
 		usageSource = model.UsageSourceEstimated
 		input = int64(len(body) / 4)
 	}
 
-	currency := user.Currency
-	if currency == "" {
-		currency = "USD"
-	}
+	currency := chargeCurrency(price, user.Currency)
 
 	var (
 		inputPrice, outputPrice, cachedInputPrice, cacheCreationPrice        model.Money
@@ -749,9 +794,6 @@ func (h *ChatHandler) settleSuccess(
 		cachedInputPrice = price.CachedInputPrice
 		cacheCreationPrice = price.CacheCreationPrice
 		ratio = decimal.NewFromFloat(price.Ratio)
-		if price.Currency != "" {
-			currency = price.Currency
-		}
 
 		// 普通输入 = 总输入 - 缓存命中 - 缓存创建（防负）
 		normalInput := input - cached - cacheCreation
@@ -776,24 +818,9 @@ func (h *ChatHandler) settleSuccess(
 	}
 
 	// 结算币种固定为 CNY：CNY 定价直接结算，其他币种（USD）按配置汇率折算后扣减余额
-	settleCurrency := model.CurrencyCNY
-	settleCost := model.Money{Decimal: decimal.Zero}
-	var exchangeRate *model.Money
-	billingStatus := model.BillingStatusSettled
-
-	if strings.EqualFold(currency, model.CurrencyCNY) {
-		settleCost = totalCost
-	} else {
-		rateRecord, rateErr := h.exchangeRateRepo.Get(ctx, currency, model.CurrencyCNY)
-		if rateErr != nil || rateRecord == nil || !rateRecord.Rate.IsPositive() {
-			// 汇率缺失：仅标记结算失败，日志与计费流水仍照常写入，响应不受影响
-			logger.Error(ctx, "resolve exchange rate failed (from=%s to=%s): err=%v", currency, model.CurrencyCNY, rateErr)
-			billingStatus = model.BillingStatusFailed
-		} else {
-			rate := model.Money{Decimal: rateRecord.Rate.Decimal.Round(8)}
-			settleCost = model.Money{Decimal: totalCost.Decimal.Mul(rate.Decimal).Round(8)}
-			exchangeRate = &rate
-		}
+	settleCost := model.NewMoney(totalCost.Round(8))
+	if exchangeRate != nil {
+		settleCost = model.NewMoney(totalCost.Mul(exchangeRate.Decimal).Round(8))
 	}
 
 	log := &model.RequestLog{
@@ -837,6 +864,9 @@ func (h *ChatHandler) settleSuccess(
 	if res.CancelledBy != "" {
 		log.CancelledBy = &res.CancelledBy
 	}
+	if res.StreamErr != nil {
+		applyStreamFailure(log, res.StreamErr)
+	}
 	if res.TTFTMs > 0 {
 		log.TTFTMs = i64Ptr(res.TTFTMs)
 	}
@@ -874,16 +904,16 @@ func (h *ChatHandler) settleSuccess(
 		CachedInputCost:     cachedInputCost,
 		CacheCreationCost:   cacheCreationCost,
 		TotalCost:           totalCost,
-		SettleCurrency:      settleCurrency,
+		SettleCurrency:      model.CurrencyCNY,
 		SettleCost:          settleCost,
 		ExchangeRate:        exchangeRate,
-		Status:              billingStatus,
+		Status:              model.BillingStatusSettled,
 	}
 
-	// 同一事务写日志 + 扣减余额 + 落计费流水；失败仅记录，不影响已发出的响应
-	if err := h.logRepo.CreateWithBilling(ctx, log, billing); err != nil {
-		logger.Error(ctx, "write log with billing failed: %v", err)
-		return
+	// 不继承客户端断连或超时，给用量交接单独的写入期限。
+	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelWrite()
+	if err := h.logRepo.CreateWithBilling(writeCtx, log, billing, h.requestPayload(log, body, res.ResponseBody)); err != nil {
+		logger.Error(ctx, "write settlement %s: %v", requestID, err)
 	}
-	h.savePayload(ctx, log, body, res.ResponseBody)
 }

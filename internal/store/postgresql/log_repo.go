@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -17,8 +18,8 @@ import (
 type LogRepo interface {
 	// Create 写入一条请求日志（用于登录/充值等仅日志场景）
 	Create(ctx context.Context, log *model.RequestLog) error
-	// CreateWithBilling 同一事务内写入请求日志并扣减用户余额、落计费流水
-	CreateWithBilling(ctx context.Context, log *model.RequestLog, billing *model.BillingRecord) error
+	// CreateWithBilling 先持久化用量快照，再尝试写入日志、扣款和计费流水。
+	CreateWithBilling(ctx context.Context, log *model.RequestLog, billing *model.BillingRecord, payload *model.RequestPayload) error
 	// CreatePayload 写入请求/响应原文（需先写入对应 request_logs 行）
 	CreatePayload(ctx context.Context, payload *model.RequestPayload) error
 	// CreateAudit 写入一条控制面审计日志
@@ -34,12 +35,13 @@ type LogRepo interface {
 }
 
 type logRepo struct {
-	db *gorm.DB
+	db     *gorm.DB
+	backup *settlementBackup
 }
 
 // NewLogRepo 创建日志仓储
-func NewLogRepo(db *gorm.DB) LogRepo {
-	return &logRepo{db: db}
+func NewLogRepo(db *gorm.DB, rdb *redis.Client) LogRepo {
+	return &logRepo{db: db, backup: newSettlementBackup(rdb)}
 }
 
 func (r *logRepo) Create(ctx context.Context, log *model.RequestLog) error {
@@ -55,69 +57,6 @@ func (r *logRepo) CreatePayload(ctx context.Context, payload *model.RequestPaylo
 
 func (r *logRepo) CreateAudit(ctx context.Context, audit *model.AuditLog) error {
 	return r.db.WithContext(ctx).Create(audit).Error
-}
-
-// CreateWithBilling 同一事务内：写日志 → 锁定用户余额 → 扣减（允许为负）→ 写计费流水。
-// 说明：本层不做余额下限拦截，余额不足时照常扣成负数，由下一次请求的准入校验拒绝；
-// 同一请求再次结算时返回首次入账的快照；
-// 不显式写入 total_tokens（数据库生成列，只读）。
-func (r *logRepo) CreateWithBilling(ctx context.Context, log *model.RequestLog, billing *model.BillingRecord) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		insert := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "request_id"}},
-			DoNothing: true,
-		}).Create(log)
-		if insert.Error != nil {
-			return insert.Error
-		}
-		if insert.RowsAffected == 0 {
-			// 只有已完成同一笔消费的事务才可重放，其他类型的同 ID 日志仍报错。
-			var original model.RequestLog
-			if err := tx.Where("request_id = ? AND log_type = ? AND user_id = ? AND model = ?",
-				log.RequestID, model.LogTypeConsumption, billing.UserID, billing.Model).Take(&original).Error; err != nil {
-				return err
-			}
-			var settled model.BillingRecord
-			if err := tx.Where("request_id = ? AND user_id = ?", original.RequestID, billing.UserID).Take(&settled).Error; err != nil {
-				return err
-			}
-			*log, *billing = original, settled
-			return nil
-		}
-
-		var user model.User
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ?", billing.UserID).First(&user).Error; err != nil {
-			return err
-		}
-
-		// 结算币种兜底为 CNY（防御性处理，避免历史调用方未赋值）
-		if billing.SettleCurrency == "" {
-			billing.SettleCurrency = model.CurrencyCNY
-		}
-
-		before := user.Balance
-		billing.BalanceBefore = &before
-
-		// 结算失败（如汇率缺失）：只锁定并记录余额快照，不做任何扣减
-		if billing.Status == model.BillingStatusFailed {
-			billing.BalanceAfter = &before
-			return tx.Create(billing).Error
-		}
-
-		after := model.Money{Decimal: before.Decimal.Sub(billing.SettleCost.Decimal)}
-		billing.BalanceAfter = &after
-
-		// 允许扣减为负：不做余额下限拦截，透支由下一次请求的准入校验处理
-		res := tx.Model(&model.User{}).
-			Where("id = ?", billing.UserID).
-			Update("balance", gorm.Expr("balance - ?", billing.SettleCost))
-		if res.Error != nil {
-			return res.Error
-		}
-
-		return tx.Create(billing).Error
-	})
 }
 
 // List 分页查询日志列表
@@ -442,100 +381,28 @@ func (r *logRepo) GetByID(ctx context.Context, id int64) (*model.LogDetail, erro
 	return detail, nil
 }
 
-// ResolvePrice 解析计价单价快照。
-// 价格方案挂载在「渠道 × 模型」行上，但计费按逻辑模型名生效：
-// 先精确匹配当前渠道的模型行，未命中再回退到同名逻辑模型在其他渠道上的绑定，
-// 避免多渠道路由（或模型名大小写差异）导致漏计价。
+// ResolvePrice 使用与路由相同的对外模型名精确匹配。优先使用当前渠道的绑定，
+// 缺失时沿用其他渠道同一逻辑模型最近的绑定，倍率始终取当前渠道。
 func (r *logRepo) ResolvePrice(ctx context.Context, channelID int64, externalModel string) (*model.PriceSnapshot, error) {
-	name := strings.TrimSpace(externalModel)
-	if name == "" {
+	if externalModel == "" {
 		return nil, nil
 	}
 
-	price, err := r.findPrice(ctx, name, &channelID)
-	if err != nil {
-		return nil, err
+	var price model.PriceSnapshot
+	result := r.db.WithContext(ctx).Raw(`
+		SELECT p.input_price, p.output_price, p.cached_input_price, p.cache_creation_price, p.currency,
+		       CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
+		FROM models AS m
+		JOIN model_price_bindings AS b ON b.model_id = m.id AND b.deleted_at IS NULL
+		JOIN model_prices AS p ON p.id = b.model_price_id
+		LEFT JOIN models AS routed ON routed.channel_id = ? AND routed.name = m.name AND routed.deleted_at IS NULL
+		WHERE m.name = ? AND m.deleted_at IS NULL
+		ORDER BY CASE WHEN m.channel_id = ? THEN 0 ELSE 1 END, b.id DESC
+		LIMIT 1`, channelID, externalModel, channelID).Scan(&price)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return nil, result.Error
 	}
-	if price == nil {
-		// 价格允许跨渠道回退，但倍率仍取当前渠道，避免串用其他渠道的折扣
-		price, err = r.findPrice(ctx, name, nil)
-		if err != nil || price == nil {
-			return price, err
-		}
-	}
-
-	ratio, err := r.resolveChannelRatio(ctx, channelID, name)
-	if err != nil {
-		return nil, err
-	}
-	price.Ratio = ratio
-	return price, nil
-}
-
-// resolveChannelRatio 查询当前渠道下该模型的计费倍率。
-// 先按对外模型名匹配，再按上游模型名匹配；未配置或数据异常时按官方价 1 处理。
-func (r *logRepo) resolveChannelRatio(ctx context.Context, channelID int64, name string) (float64, error) {
-	for _, column := range []string{"name", "upstream_model"} {
-		var m model.Model
-		err := r.db.WithContext(ctx).
-			Select("ratio").
-			Where("channel_id = ? AND LOWER("+column+") = LOWER(?)", channelID, name).
-			Order("id DESC").
-			Take(&m).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		if m.Ratio > 0 {
-			return m.Ratio, nil
-		}
-		return 1.0, nil
-	}
-	return 1.0, nil
-}
-
-// findPrice 查询模型名对应的价格方案；channelID 非空时仅限该渠道。
-// 先按对外模型名（models.name）匹配，再按上游模型名（models.upstream_model）匹配：
-// 客户端可能直接用上游模型名请求（此时路由走兜底策略仍可成功），价格需要能对上。
-func (r *logRepo) findPrice(ctx context.Context, name string, channelID *int64) (*model.PriceSnapshot, error) {
-	for _, column := range []string{"m.name", "m.upstream_model"} {
-		price, err := r.findPriceBy(ctx, column, name, channelID)
-		if err != nil || price != nil {
-			return price, err
-		}
-	}
-	return nil, nil
-}
-
-// findPriceBy 按指定模型列查询价格方案；channelID 非空时仅限该渠道。
-func (r *logRepo) findPriceBy(ctx context.Context, column, name string, channelID *int64) (*model.PriceSnapshot, error) {
-	query := r.db.WithContext(ctx).Model(&model.ModelPrice{}).
-		Select("model_prices.*").
-		Joins("JOIN model_price_bindings b ON b.model_price_id = model_prices.id AND b.deleted_at IS NULL").
-		Joins("JOIN models m ON m.id = b.model_id AND m.deleted_at IS NULL").
-		Where("LOWER("+column+") = LOWER(?)", name)
-	if channelID != nil {
-		query = query.Where("m.channel_id = ?", *channelID)
-	}
-
-	var price model.ModelPrice
-	if err := query.Order("b.id DESC").Limit(1).Scan(&price).Error; err != nil {
-		return nil, err
-	}
-	if price.ID == 0 {
-		return nil, nil
-	}
-	return &model.PriceSnapshot{
-		InputPrice:         price.InputPrice,
-		OutputPrice:        price.OutputPrice,
-		CachedInputPrice:   price.CachedInputPrice,
-		CacheCreationPrice: price.CacheCreationPrice,
-		// 倍率由 ResolvePrice 按当前渠道模型行覆盖；此处兜底为官方价
-		Ratio:    1.0,
-		Currency: price.Currency,
-	}, nil
+	return &price, nil
 }
 
 // toBillingDetail 将计费流水映射为对外计费明细视图

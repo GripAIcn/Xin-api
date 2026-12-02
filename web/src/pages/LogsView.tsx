@@ -31,6 +31,7 @@ import {
 } from '@/components/ui/table'
 import { fetchLogDetail } from '@/api/modules/logs'
 import { formatDate, formatTime } from '@/lib/format'
+import { resolveRange, RANGE_OPTIONS, type RangeKey } from '@/lib/time-range'
 import { useAuthStore } from '@/stores/auth'
 import { useLogsStore } from '@/stores/logs'
 import type { LogDetail, LogItem, LogListQuery, LogType } from '@/types/api'
@@ -60,58 +61,6 @@ const toOptionalNumber = (value: string): number | undefined => {
   if (!trimmed) return undefined
   const num = Number(trimmed)
   return Number.isFinite(num) ? num : undefined
-}
-
-// 时间范围预设（不支持自定义时间）
-type TimeRange = 'today' | '1d' | '7d' | 'week' | '30d' | 'month'
-
-const TIME_RANGE_OPTIONS: { value: TimeRange; label: string }[] = [
-  { value: 'today', label: '当天' },
-  { value: '1d', label: '1天' },
-  { value: '7d', label: '7天' },
-  { value: 'week', label: '本周' },
-  { value: '30d', label: '30天' },
-  { value: 'month', label: '本月' },
-]
-
-const DAY_MS = 24 * 60 * 60 * 1000
-
-const pad = (n: number): string => String(n).padStart(2, '0')
-
-// Date → 后端可解析的 "YYYY-MM-DD HH:mm:ss"
-const formatTimeParam = (d: Date): string =>
-  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-
-// 按预设计算查询区间：起始时间 → 当前时间
-const buildTimeRange = (range: TimeRange): { start_time: string; end_time: string } => {
-  const end = new Date()
-  const start = new Date(end)
-  start.setHours(0, 0, 0, 0)
-
-  switch (range) {
-    case 'today':
-      break
-    case '1d':
-      start.setTime(end.getTime() - DAY_MS)
-      break
-    case '7d':
-      start.setTime(end.getTime() - 7 * DAY_MS)
-      break
-    case 'week': {
-      // 周一作为一周起始（getDay：0=周日）
-      const day = start.getDay()
-      start.setDate(start.getDate() - (day === 0 ? 6 : day - 1))
-      break
-    }
-    case '30d':
-      start.setTime(end.getTime() - 30 * DAY_MS)
-      break
-    case 'month':
-      start.setDate(1)
-      break
-  }
-
-  return { start_time: formatTimeParam(start), end_time: formatTimeParam(end) }
 }
 
 const dash = (value: string | number | null | undefined): ReactNode =>
@@ -429,7 +378,7 @@ export default function LogsView() {
   const [upstreamReqId, setUpstreamReqId] = useState('')
   const [isStream, setIsStream] = useState('all')
   const [status, setStatus] = useState('all')
-  const [timeRange, setTimeRange] = useState<TimeRange>('today')
+  const [timeRange, setTimeRange] = useState<RangeKey>('today')
 
   const [detailOpen, setDetailOpen] = useState(false)
   const [detail, setDetail] = useState<LogDetail | null>(null)
@@ -439,12 +388,11 @@ export default function LogsView() {
 
   useEffect(() => {
     // 首次进入按默认时间范围（当天）查询
-    setFilter(buildTimeRange(timeRange))
+    setFilter(resolveRange('today'))
     void fetchList().catch((e) => {
       toast.error((e as Error)?.message || '加载日志列表失败')
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fetchList])
+  }, [fetchList, setFilter])
 
   const buildFilters = (): LogListQuery => ({
     log_type: logType === 'all' ? undefined : (logType as LogType),
@@ -458,7 +406,7 @@ export default function LogsView() {
     upstream_req_id: upstreamReqId.trim() || undefined,
     is_stream: isStream === 'all' ? undefined : isStream === 'true',
     status: status === 'all' ? undefined : (status as LogListQuery['status']),
-    ...buildTimeRange(timeRange),
+    ...resolveRange(timeRange),
   })
 
   const handleSearch = async () => {
@@ -484,7 +432,7 @@ export default function LogsView() {
     setStatus('all')
     setTimeRange('today')
     resetFilters()
-    setFilter(buildTimeRange('today'))
+    setFilter(resolveRange('today'))
     try {
       await fetchList()
     } catch (e) {
@@ -677,13 +625,13 @@ export default function LogsView() {
             <Field label="时间范围">
               <Select
                 value={timeRange}
-                onValueChange={(v) => setTimeRange(v as TimeRange)}
+                onValueChange={(v) => setTimeRange(v as RangeKey)}
               >
                 <SelectTrigger className="w-32">
                   <SelectValue placeholder="时间范围" />
                 </SelectTrigger>
                 <SelectContent>
-                  {TIME_RANGE_OPTIONS.map((o) => (
+                  {RANGE_OPTIONS.map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {o.label}
                     </SelectItem>

@@ -2,15 +2,18 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"Xin-api/config"
+	"Xin-api/internal/adapter"
 	"Xin-api/internal/model"
 	"Xin-api/internal/store/postgresql"
 )
@@ -89,14 +92,56 @@ func isChannelFailure(err error) bool {
 		return false
 	}
 	var upstream *UpstreamError
+	var stream *adapter.StreamError
+	var status int
 	if errors.As(err, &upstream) {
-		// 鉴权使用渠道凭证；超时、供应商限流、鉴权与服务端故障反映渠道状态。
-		return upstream.StatusCode == http.StatusUnauthorized ||
-			upstream.StatusCode == http.StatusRequestTimeout ||
-			upstream.StatusCode == http.StatusTooManyRequests ||
-			upstream.StatusCode >= 500
+		status = upstream.StatusCode
+		if status == http.StatusForbidden {
+			return forbiddenCredentialFailure(upstream.Body)
+		}
+	} else if errors.As(err, &stream) {
+		status = stream.Status
+	} else {
+		return err != nil
 	}
-	return err != nil
+	return status == http.StatusUnauthorized || status == http.StatusRequestTimeout ||
+		status == http.StatusTooManyRequests || status >= 500
+}
+
+// 403 也可能仅拒绝本次模型或内容；识别明确指向渠道密钥、账号或项目的错误码。
+func forbiddenCredentialFailure(body []byte) bool {
+	var payload struct {
+		Error struct {
+			Code    json.RawMessage `json:"code"`
+			Type    string          `json:"type"`
+			Details []struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	credentialCode := func(code string) bool {
+		switch strings.ToLower(code) {
+		case "invalid_api_key", "api_key_invalid", "api_key_revoked", "api_key_expired",
+			"authentication_error", "account_deactivated", "organization_deactivated",
+			"consumer_suspended", "service_disabled":
+			return true
+		}
+		return false
+	}
+	var code string
+	_ = json.Unmarshal(payload.Error.Code, &code) // Google 的顶层 code 为 HTTP 状态数字
+	if credentialCode(code) || credentialCode(payload.Error.Type) {
+		return true
+	}
+	for _, detail := range payload.Error.Details {
+		if credentialCode(detail.Reason) {
+			return true
+		}
+	}
+	return false
 }
 
 // RecoveryLoop 后台协程：定期扫描熔断渠道并尝试恢复
