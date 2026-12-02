@@ -53,7 +53,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { formatDate } from '@/lib/format'
-import { pendingRecharges, useUsersStore } from '@/stores/users'
+import { pendingRecharges, watchPendingRecharges, useUsersStore } from '@/stores/users'
 import type { User } from '@/types/api'
 
 const createUserSchema = z.object({
@@ -115,7 +115,13 @@ export default function UsersView() {
   const [rechargeSubmitting, setRechargeSubmitting] = useState(false)
   const rechargeInFlight = useRef(false)
   const [pending, setPending] = useState<ReturnType<typeof pendingRecharges>>([])
-  const [showNewRecharge, setShowNewRecharge] = useState(false)
+  const [acknowledgedPending, setAcknowledgedPending] = useState<string[]>([])
+  const showNewRecharge = pending.every((item) => acknowledgedPending.includes(item.operationID))
+  const rechargeTargetId = rechargeTarget?.id
+  useEffect(() => {
+    if (rechargeTargetId === undefined) return
+    return watchPendingRecharges(rechargeTargetId, setPending)
+  }, [rechargeTargetId])
   const rechargeUser = users.find((user) => user.id === rechargeTarget?.id)
 
   const [resetTarget, setResetTarget] = useState<User | null>(null)
@@ -175,7 +181,7 @@ export default function UsersView() {
     rechargeForm.reset({ amount: 0 })
     const saved = pendingRecharges(row.id)
     setPending(saved)
-    setShowNewRecharge(saved.length === 0)
+    setAcknowledgedPending([])
     setRechargeTarget(row)
   }
 
@@ -184,13 +190,13 @@ export default function UsersView() {
     rechargeInFlight.current = true
     setRechargeSubmitting(true)
     try {
-      await recharge(rechargeTarget.id, amount, retryOperationID)
+      await recharge(rechargeTarget.id, amount, { retryOperationID, acknowledgedPending })
       toast.success(retryOperationID ? '已确认这笔充值' : '充值成功')
       setRechargeTarget(null)
     } catch (e) {
       const saved = pendingRecharges(rechargeTarget.id)
       setPending(saved)
-      setShowNewRecharge(saved.length === 0)
+      setAcknowledgedPending([])
       rechargeForm.reset({ amount: 0 })
       toast.error((e as Error)?.message || '充值未确认')
     } finally {
@@ -207,7 +213,7 @@ export default function UsersView() {
       const posted = await checkRecharge(rechargeTarget.id, operationID)
       const saved = pendingRecharges(rechargeTarget.id)
       setPending(saved)
-      setShowNewRecharge(saved.length === 0)
+      setAcknowledgedPending([])
       if (posted) toast.success('这笔充值已入账')
       else toast.info('暂未查到入账记录，可用原单号重试')
     } catch (e) {
@@ -536,7 +542,7 @@ export default function UsersView() {
               {rechargeUser?.balance ?? '—'} {rechargeTarget?.currency || 'CNY'}）
             </DialogDescription>
           </DialogHeader>
-          {pending.length > 0 && !showNewRecharge ? (
+          {!showNewRecharge ? (
             <div className="space-y-3">
               <p className="text-sm text-muted-foreground">
                 以下充值尚未收到确认。重试会沿用原单号，每笔只入账一次。
@@ -571,7 +577,7 @@ export default function UsersView() {
                 ))}
               </ul>
               <DialogFooter>
-                <Button disabled={rechargeSubmitting} onClick={() => setShowNewRecharge(true)}>
+                <Button disabled={rechargeSubmitting} onClick={() => setAcknowledgedPending(pending.map((item) => item.operationID))}>
                   发起另一笔充值
                 </Button>
               </DialogFooter>

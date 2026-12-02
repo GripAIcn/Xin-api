@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 
 	"Xin-api/internal/adapter"
 	"Xin-api/internal/inbound"
@@ -29,6 +31,7 @@ import (
 type ChatHandler struct {
 	channelRepo      postgresql.ChannelRepo
 	redis            *redis.Client
+	ledgerID         string
 	cacheExpire      time.Duration
 	router           routing.Router
 	breaker          service.ChannelBreaker
@@ -48,6 +51,7 @@ type ChatHandler struct {
 func NewChatHandler(
 	channelRepo postgresql.ChannelRepo,
 	rdb *redis.Client,
+	ledgerID string,
 	cacheExpire time.Duration,
 	router routing.Router,
 	breaker service.ChannelBreaker,
@@ -63,6 +67,7 @@ func NewChatHandler(
 	return &ChatHandler{
 		channelRepo:      channelRepo,
 		redis:            rdb,
+		ledgerID:         ledgerID,
 		cacheExpire:      cacheExpire,
 		router:           router,
 		breaker:          breaker,
@@ -261,9 +266,16 @@ func (h *ChatHandler) writeErrorLog(
 	h.saveLog(ctx, log, requestBody, nil)
 }
 
+func activeChannelKey(ledgerID, modelName string) string {
+	return "xin:ledger:" + ledgerID + ":channels:active:" + modelName
+}
+
 // getChannelsWithCache 优先从缓存获取渠道，未命中则查数据库
 func (h *ChatHandler) getChannelsWithCache(ctx context.Context, modelName string) ([]model.Channel, error) {
-	cacheKey := fmt.Sprintf("xin:channels:active:%s", modelName)
+	if h.redis == nil || h.ledgerID == "" {
+		return h.channelRepo.ListActiveByModel(ctx, modelName)
+	}
+	cacheKey := activeChannelKey(h.ledgerID, modelName)
 
 	// 1. 尝试从缓存获取
 	if cached, err := h.redis.Get(ctx, cacheKey).Bytes(); err == nil {
@@ -371,13 +383,17 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		return
 	}
 
-	// 解析规范 body 的 stream 标记（用于日志快照）
+	// 从规范请求读取流式标记和依赖 Gemini 上游的思考配置。
 	var streamMeta struct {
-		Stream bool `json:"stream"`
+		Stream           bool `json:"stream"`
+		GenerationConfig struct {
+			ThinkingConfig json.RawMessage `json:"thinkingConfig"`
+		} `json:"generationConfig"`
 	}
 	_ = json.Unmarshal(body, &streamMeta)
 	isStream := streamMeta.Stream || opts.Stream
 	rc.IsStream = isStream
+	requiresGemini := protocol == inbound.ProtocolGemini && streamMeta.GenerationConfig.ThinkingConfig != nil
 
 	// 1. 统一用 openai 适配器从规范 body 提取对外模型名
 	openaiAdapter, err := h.adapterGroup.GetAdapter("openai")
@@ -426,7 +442,12 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	}
 
 	// 3. 查询可用渠道（使用缓存）
-	channels, err := h.getChannelsWithCache(ctx, modelName)
+	listChannels := h.getChannelsWithCache
+	if requiresGemini {
+		// 精确的预算依赖当前渠道的供应商配置。
+		listChannels = h.channelRepo.ListActiveByModel
+	}
+	channels, err := listChannels(ctx, modelName)
 	if err != nil {
 		logger.Error(ctx, "list channels failed: %v", err)
 		h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
@@ -439,6 +460,17 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			model.LogTypeError, model.ErrorStageLocal, "model_not_found", "model not registered or no active channel", nil, nil, nil, rawBody)
 		h.abortLocalError(c, codec, response.ModelNotFound)
 		return
+	}
+
+	// 仅 Gemini 渠道可执行该思考配置，跨渠道重试也要保留这一约束。
+	if requiresGemini {
+		channels = slices.DeleteFunc(slices.Clone(channels), func(ch model.Channel) bool { return ch.Provider != "gemini" })
+		if len(channels) == 0 {
+			h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
+				model.LogTypeError, model.ErrorStageLocal, "no_channel", "no Gemini channel supports thinkingConfig", nil, nil, nil, rawBody)
+			h.abortLocalError(c, codec, response.ServiceUnavailable)
+			return
+		}
 	}
 
 	// 4. 选路（priority 优先，同级加权轮询）+ 跨渠道重试
@@ -459,7 +491,8 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		maxAttempts   int
 	)
 
-	for attempt := 1; ; attempt++ {
+	attempt := 0
+	for {
 		route, err = h.router.Route(ctx, routing.RouteRequest{
 			Model:             modelName,
 			Protocol:          codec.Name(),
@@ -475,12 +508,20 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		// 候选渠道可能来自旧缓存。对本次转发使用的上游、凭证、单价和倍率取同一份配置。
 		var snapshot *model.ModelRoute
 		snapshot, priceErr = h.channelRepo.ResolveModelRoute(ctx, selected.ID, modelName)
+		unavailable := errors.Is(priceErr, postgresql.ErrPriceUnavailable) || errors.Is(priceErr, gorm.ErrRecordNotFound)
 		if priceErr == nil {
 			selected = &snapshot.Channel
-			if !routing.SupportsProtocol(*selected, codec.Name()) {
+			if !routing.SupportsProtocol(*selected, codec.Name()) || (requiresGemini && selected.Provider != "gemini") {
 				priceErr = errors.New("channel no longer supports the requested protocol")
+				unavailable = true
 			}
 		}
+		// 候选渠道的模型、方案或协议可能已变更。跳过失效配置不占用上游重试额度。
+		if unavailable && ctx.Err() == nil {
+			retryChannels = append(retryChannels, selected.ID)
+			continue
+		}
+		attempt++
 		if attempt == 1 {
 			maxAttempts = max(1, selected.MaxRetries+1)
 		}

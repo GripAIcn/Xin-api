@@ -25,7 +25,7 @@ function formatContextLength(value: number): string {
   return String(value)
 }
 
-// 汇总模型启用状态：全部启用 / 全部禁用 / 混合 / 无渠道
+// 按可路由的渠道数显示逻辑模型的可用性。
 export function summarizeStatus(
   channels: ModelChannelEntry[],
 ): GroupStatusSummary {
@@ -33,14 +33,14 @@ export function summarizeStatus(
   if (total === 0) {
     return { tone: 'muted', label: '无渠道' }
   }
-  const active = channels.filter((c) => c.status === 'active').length
-  if (active === total) {
-    return { tone: 'success', label: '全部启用' }
+  const routable = channels.filter((c) => c.routable).length
+  if (routable === total) {
+    return { tone: 'success', label: '全部可路由' }
   }
-  if (active === 0) {
-    return { tone: 'muted', label: '全部禁用' }
+  if (routable === 0) {
+    return { tone: 'muted', label: '无可用路由' }
   }
-  return { tone: 'warning', label: `${active} 启用 / ${total - active} 禁用` }
+  return { tone: 'warning', label: `${routable} / ${total} 可路由` }
 }
 
 // 汇总上下文长度：一致则显示格式化值，多值则 "多值"，无有效值则 "-"

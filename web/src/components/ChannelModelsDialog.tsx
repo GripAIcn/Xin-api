@@ -53,6 +53,7 @@ import {
 } from '@/components/ui/table'
 import { useChannelStore } from '@/stores/channels'
 import { usePriceStore } from '@/stores/prices'
+import { modelPriceOptions } from '@/lib/model-price-options'
 import type { ChannelModel } from '@/types/api'
 
 const modelFormSchema = z.object({
@@ -200,18 +201,12 @@ export default function ChannelModelsDialog({
     }
   }, [open, channelId, fetchModels])
 
-  // 打开且价格方案列表为空时，只读拉取一次作为下拉选项
   useEffect(() => {
-    if (!open) return
-    if (usePriceStore.getState().prices.length === 0) {
-      void usePriceStore
-        .getState()
-        .fetchAll()
-        .catch(() => {
-          /* 静默失败：无方案选项时仍可提交（视为不绑定） */
-        })
-    }
-  }, [open])
+    if (!formOpen) return
+    void usePriceStore.getState().fetchAll().catch((error: unknown) => {
+      toast.error(error instanceof Error ? error.message : '加载价格方案失败')
+    })
+  }, [formOpen])
 
   const openCreate = () => {
     setEditingModel(null)
@@ -621,9 +616,9 @@ export default function ChannelModelsDialog({
                       </FormControl>
                       <SelectContent>
                         <SelectItem value="0">不绑定</SelectItem>
-                        {prices.map((p) => (
-                          <SelectItem key={p.id} value={String(p.id)}>
-                            {p.name}
+                        {modelPriceOptions(prices, field.value).map((option) => (
+                          <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
+                            {option.label}
                           </SelectItem>
                         ))}
                       </SelectContent>

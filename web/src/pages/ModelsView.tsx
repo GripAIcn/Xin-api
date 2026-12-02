@@ -104,7 +104,7 @@ export default function ModelsView() {
               <TableRow>
                 <TableHead className="min-w-[160px]">模型名</TableHead>
                 <TableHead className="w-[120px]">渠道数</TableHead>
-                <TableHead className="w-[150px]">状态</TableHead>
+                <TableHead className="w-[150px]">路由状态</TableHead>
                 <TableHead className="w-[100px]">上下文</TableHead>
                 <TableHead className="min-w-[180px]">能力</TableHead>
                 <TableHead className="w-[100px]">操作</TableHead>

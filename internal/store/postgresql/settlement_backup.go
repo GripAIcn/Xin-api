@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -42,14 +43,33 @@ func OpenSettlementBackup(db *gorm.DB, client *redis.Client) (*SettlementBackup,
 	if err := db.First(&ledger, 1).Error; err != nil {
 		return nil, err
 	}
-	if count, err := client.HLen(ctx, legacySettlementKey).Result(); err == nil && count > 0 {
-		log.Printf("[billing] %d legacy Redis settlements have no ledger ID; see the deployment guide before claiming them", count)
+	var unowned int64
+	inspection, stopInspection := context.WithTimeout(ctx, time.Second)
+	err := db.WithContext(inspection).Model(&model.PendingSettlement{}).Where("ledger_id IS NULL").Count(&unowned).Error
+	stopInspection()
+	if err != nil {
+		log.Printf("[billing] inspect legacy PostgreSQL settlements: %v", err)
+	} else if unowned > 0 {
+		log.Printf("[billing] %d PostgreSQL settlements have no ledger ID; see the deployment guide before claiming them", unowned)
+	}
+	if client != nil {
+		if count, err := client.HLen(ctx, legacySettlementKey).Result(); err == nil && count > 0 {
+			log.Printf("[billing] %d legacy Redis settlements have no ledger ID; see the deployment guide before claiming them", count)
+		}
 	}
 	return &SettlementBackup{client: client, ledgerID: ledger.LedgerID, key: legacySettlementKey + ":" + ledger.LedgerID}, nil
 }
 
-func (b *SettlementBackup) store(ctx context.Context, snapshot *settlementSnapshot, pgErr error) error {
+// LedgerID returns the identity loaded at startup; PG-only callers can omit a Redis backup.
+func (b *SettlementBackup) LedgerID() string {
 	if b == nil {
+		return ""
+	}
+	return b.ledgerID
+}
+
+func (b *SettlementBackup) store(ctx context.Context, snapshot *settlementSnapshot, pgErr error) error {
+	if b == nil || b.client == nil {
 		return fmt.Errorf("persist settlement: %w", pgErr)
 	}
 	// 备用存储仅保留账务数据与日志元信息，请求和响应原文可能包含敏感信息。
@@ -79,7 +99,7 @@ var acknowledgeSettlements = redis.NewScript(`
 	return 1`)
 
 func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
-	if b == nil {
+	if b == nil || b.client == nil {
 		return nil
 	}
 	var cursor uint64
@@ -90,7 +110,7 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 			return err
 		}
 		jobs := make([]model.PendingSettlement, 0, len(entries)/2)
-		args := make([]any, 0, len(entries))
+		values := make([]string, 0, len(entries)/2)
 		for i := 0; i < len(entries); i += 2 {
 			var entry backupEntry
 			if err := json.Unmarshal([]byte(entries[i+1]), &entry); err != nil || entry.LedgerID != b.ledgerID || !matchesSettlementRequest(entry.Snapshot, entries[i]) {
@@ -98,14 +118,27 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 				continue
 			}
 			jobs = append(jobs, model.PendingSettlement{RequestID: entries[i], Snapshot: entry.Snapshot})
-			args = append(args, entries[i], entries[i+1])
+			values = append(values, entries[i+1])
 		}
 		if len(jobs) > 0 {
-			if err := b.transfer(ctx, db, jobs); err != nil {
+			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			conflicts, err := enqueueSettlements(writeCtx, db, b.ledgerID, jobs)
+			cancel()
+			if err != nil {
 				return err
 			}
-			if err := acknowledgeSettlements.Run(ctx, b.client, []string{b.key}, args...).Err(); err != nil {
-				return err
+			args := make([]any, 0, 2*len(jobs))
+			for i, job := range jobs {
+				if slices.Contains(conflicts, job.RequestID) {
+					invalid = fmt.Errorf("PG request %q has a foreign or unknown owner; kept in Redis", job.RequestID)
+					continue
+				}
+				args = append(args, job.RequestID, values[i])
+			}
+			if len(args) > 0 {
+				if err := acknowledgeSettlements.Run(ctx, b.client, []string{b.key}, args...).Err(); err != nil {
+					return err
+				}
 			}
 		}
 		if next == 0 {
@@ -113,19 +146,6 @@ func (b *SettlementBackup) restore(ctx context.Context, db *gorm.DB) error {
 		}
 		cursor = next
 	}
-}
-
-// Validate the live PostgreSQL target in the same transaction that accepts the jobs.
-func (b *SettlementBackup) transfer(ctx context.Context, db *gorm.DB, jobs []model.PendingSettlement) error {
-	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	return db.WithContext(writeCtx).Transaction(func(tx *gorm.DB) error {
-		var ledger model.SettlementLedger
-		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Where("slot = 1 AND ledger_id = ?", b.ledgerID).Take(&ledger).Error; err != nil {
-			return fmt.Errorf("verify settlement target ledger: %w", err)
-		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&jobs).Error
-	})
 }
 
 func matchesSettlementRequest(data []byte, requestID string) bool {
@@ -144,26 +164,51 @@ var claimLegacyEntry = redis.NewScript(`
 	redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 	return redis.call("HDEL", KEYS[1], ARGV[1])`)
 
-// ClaimLegacySettlement transfers one operator-verified request. Old snapshots
-// have no ledger identity, so even a matching user ID cannot establish ownership.
-func (b *SettlementBackup) ClaimLegacySettlement(ctx context.Context, ledgerID, requestID string) error {
-	if ledgerID != b.ledgerID {
-		return errors.New("ledger UUID does not match the connected PostgreSQL ledger")
+// ClaimLegacySettlement moves a verified Redis request while holding the destination ledger's identity stable.
+func ClaimLegacySettlement(ctx context.Context, db *gorm.DB, client *redis.Client, ledgerID, requestID string) error {
+	if ledgerID == "" {
+		return errors.New("claim requires a ledger UUID")
 	}
-	data, err := b.client.HGet(ctx, legacySettlementKey, requestID).Bytes()
-	if err != nil {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockSettlementLedger(tx, ledgerID); err != nil {
+			return err
+		}
+		data, err := client.HGet(ctx, legacySettlementKey, requestID).Bytes()
+		if err != nil {
+			return err
+		}
+		if !matchesSettlementRequest(data, requestID) {
+			return errors.New("legacy snapshot request IDs do not match the selected request")
+		}
+		entry, err := json.Marshal(backupEntry{LedgerID: ledgerID, Snapshot: data})
+		if err != nil {
+			return err
+		}
+		key := legacySettlementKey + ":" + ledgerID
+		moved, err := claimLegacyEntry.Run(ctx, client, []string{legacySettlementKey, key}, requestID, data, entry).Int()
+		if err == nil && moved != 1 {
+			return errors.New("legacy request already moved or its snapshot conflicts")
+		}
 		return err
+	})
+}
+
+// ClaimLegacyPGSettlement assigns one operator-verified legacy row. A foreign owner is immutable.
+func ClaimLegacyPGSettlement(ctx context.Context, db *gorm.DB, ledgerID, requestID string) error {
+	if ledgerID == "" {
+		return errors.New("claim requires a ledger UUID")
 	}
-	if !matchesSettlementRequest(data, requestID) {
-		return errors.New("legacy snapshot request IDs do not match the selected request")
-	}
-	entry, err := json.Marshal(backupEntry{LedgerID: ledgerID, Snapshot: data})
-	if err != nil {
-		return err
-	}
-	moved, err := claimLegacyEntry.Run(ctx, b.client, []string{legacySettlementKey, b.key}, requestID, data, entry).Int()
-	if err == nil && moved != 1 {
-		return errors.New("legacy request already moved or its snapshot conflicts")
-	}
-	return err
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockSettlementLedger(tx, ledgerID); err != nil {
+			return err
+		}
+		claim := tx.Model(&model.PendingSettlement{}).Where("request_id = ? AND ledger_id IS NULL", requestID).Update("ledger_id", ledgerID)
+		if claim.Error != nil {
+			return claim.Error
+		}
+		if claim.RowsAffected != 1 {
+			return errors.New("no unclaimed PostgreSQL settlement with that request ID")
+		}
+		return nil
+	})
 }

@@ -25,9 +25,10 @@ func (c *geminiCodec) NormalizeRequest(body []byte, opts NormalizeOptions) ([]by
 		Contents          []geminiContent `json:"contents"`
 		SystemInstruction *geminiContent  `json:"systemInstruction"`
 		GenerationConfig  struct {
-			MaxOutputTokens *int     `json:"maxOutputTokens"`
-			Temperature     *float64 `json:"temperature"`
-			TopP            *float64 `json:"topP"`
+			MaxOutputTokens *int                       `json:"maxOutputTokens"`
+			Temperature     *float64                   `json:"temperature"`
+			TopP            *float64                   `json:"topP"`
+			ThinkingConfig  map[string]json.RawMessage `json:"thinkingConfig"`
 		} `json:"generationConfig"`
 	}
 	if len(body) > 0 {
@@ -63,6 +64,10 @@ func (c *geminiCodec) NormalizeRequest(body []byte, opts NormalizeOptions) ([]by
 	}
 	if req.GenerationConfig.TopP != nil {
 		out["top_p"] = *req.GenerationConfig.TopP
+	}
+	// Preserve provider-specific limits (including an explicit zero) for Gemini routing.
+	if req.GenerationConfig.ThinkingConfig != nil {
+		out["generationConfig"] = map[string]any{"thinkingConfig": req.GenerationConfig.ThinkingConfig}
 	}
 	return jsonx.Marshal(out)
 }

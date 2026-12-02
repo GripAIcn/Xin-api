@@ -156,7 +156,7 @@ func TestChatPricingBeforeForward(t *testing.T) {
 			cache := offlinePriceTestCache(t)
 			adapters := adapter.NewRegistry()
 			adapters.Register(adapter.NewOpenAIAdapter)
-			h := NewChatHandler(channels, cache, time.Minute,
+			h := NewChatHandler(channels, cache, "test-ledger", time.Minute,
 				routing.NewWeightedRouter(nil, nil), priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, 0),
 				adapters, inbound.NewRegistry(), logs, priceTestUser{}, tc.rates, "", false, false)
 			w := httptest.NewRecorder()
@@ -207,7 +207,10 @@ func (a *pausedPriceAdapter) BuildUpstreamRequest(body []byte, name, key string)
 func TestPostgresChatChargesRoutedModel(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
 	if err := db.AutoMigrate(&model.Channel{}, &model.Model{}, &model.ModelPrice{}, &model.ModelPriceBinding{},
-		&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.PendingSettlement{}); err != nil {
+		&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.PendingSettlement{}, &model.SettlementLedger{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postgresql.OpenSettlementBackup(db, nil); err != nil {
 		t.Fatal(err)
 	}
 	create := func(row any) {
@@ -257,7 +260,7 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 	makeHandler := func(factory adapter.AdapterFactory) *ChatHandler {
 		adapters := adapter.NewRegistry()
 		adapters.Register(factory)
-		return NewChatHandler(channelRepo, offlinePriceTestCache(t), time.Minute, routing.NewWeightedRouter(nil, nil),
+		return NewChatHandler(channelRepo, offlinePriceTestCache(t), "test-ledger", time.Minute, routing.NewWeightedRouter(nil, nil),
 			priceTestBreaker{}, service.NewStreamProxy(time.Second, 0, 0), adapters, inbound.NewRegistry(), postgresql.NewLogRepo(db, nil), postgresql.NewUserRepo(db), nil, "", false, false)
 	}
 	call := func(h *ChatHandler, name string) *httptest.ResponseRecorder {
@@ -355,7 +358,7 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 		off := model.ModelPrice{Name: "off", OutputPrice: model.MoneyFromFloat(10), Currency: model.CurrencyCNY}
 		create(&off)
 		register(primary.ID, "disabled-price", "disabled-direct", 1, &off.ID)
-		register(backup.ID, "disabled-price", "backup-priced", 1, &standard.ID)
+
 		if err := postgresql.NewModelPriceRepo(db).UpdateStatus(context.Background(), off.ID, model.ModelPriceStatusDisabled); err != nil {
 			t.Fatal(err)
 		}
@@ -369,9 +372,7 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 		if err := db.Model(&model.BillingRecord{}).Where("model = ?", "disabled-price").Count(&count).Error; err != nil || count != 0 {
 			t.Fatalf("unexpected charge: count=%d err=%v", count, err)
 		}
-		if err := db.Model(&primary).Update("max_retries", 1).Error; err != nil {
-			t.Fatal(err)
-		}
+		register(backup.ID, "disabled-price", "backup-priced", 1, &standard.ID)
 		if w := call(h, "disabled-price"); w.Code != http.StatusOK {
 			t.Fatalf("backup channel returned %d: %s", w.Code, w.Body.String())
 		}
@@ -401,7 +402,7 @@ func TestPostgresChatChargesRoutedModel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		channelsKey, mappingKey := "xin:channels:active:"+name, fmt.Sprintf("xin:modelmap:%d:%s", primary.ID, name)
+		channelsKey, mappingKey := activeChannelKey("test-ledger", name), fmt.Sprintf("xin:modelmap:%d:%s", primary.ID, name)
 		defer cache.Del(ctx, channelsKey, mappingKey)
 		if err := cache.Set(ctx, channelsKey, data, time.Minute).Err(); err != nil {
 			t.Fatal(err)

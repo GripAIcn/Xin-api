@@ -22,6 +22,43 @@ type settlementSnapshot struct {
 	Payload *model.RequestPayload
 }
 
+// Lock the ledger row through commit so a rotation cannot race a handoff or a debit.
+func lockSettlementLedger(tx *gorm.DB, expected string) (string, error) {
+	var ledger model.SettlementLedger
+	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).First(&ledger, 1).Error; err != nil {
+		return "", err
+	}
+	if expected != "" && ledger.LedgerID != expected {
+		return "", errors.New("settlement ledger UUID changed")
+	}
+	return ledger.LedgerID, nil
+}
+
+func enqueueSettlements(ctx context.Context, db *gorm.DB, expected string, jobs []model.PendingSettlement) ([]string, error) {
+	var conflicts []string
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		owner, err := lockSettlementLedger(tx, expected)
+		if err != nil {
+			return err
+		}
+		for i := range jobs {
+			jobs[i].LedgerID = &owner
+		}
+		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&jobs)
+		if insert.Error != nil || insert.RowsAffected == int64(len(jobs)) {
+			return insert.Error
+		}
+		// Only acknowledge a Redis handoff when conflicting pending IDs also belong to this ledger.
+		ids := make([]string, len(jobs))
+		for i := range jobs {
+			ids[i] = jobs[i].RequestID
+		}
+		return tx.Model(&model.PendingSettlement{}).Where("request_id IN ? AND ledger_id IS DISTINCT FROM ?", ids, owner).
+			Pluck("request_id", &conflicts).Error
+	})
+	return conflicts, err
+}
+
 // CreateWithBilling 在任何可能被余额行锁阻塞的操作之前单独提交快照。
 // 快照以请求 ID 去重，多个服务实例和重启后的恢复任务共用同一入账事务。
 func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog, bill *model.BillingRecord, payload *model.RequestPayload) error {
@@ -36,8 +73,12 @@ func (r *logRepo) CreateWithBilling(ctx context.Context, entry *model.RequestLog
 		return err
 	}
 	job := model.PendingSettlement{RequestID: entry.RequestID, Snapshot: data}
-	if err := r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
+	conflicts, err := enqueueSettlements(ctx, r.db, r.backup.LedgerID(), []model.PendingSettlement{job})
+	if err != nil {
 		return r.backup.store(ctx, &snapshot, err)
+	}
+	if len(conflicts) > 0 {
+		return r.backup.store(ctx, &snapshot, errors.New("pending request ID belongs to a foreign or unclaimed settlement"))
 	}
 
 	settled, err := r.applySettlement(ctx, job.RequestID, clause.Locking{Strength: "UPDATE"})
@@ -114,14 +155,23 @@ func permanentSettlementError(err error) bool {
 func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock clause.Locking) (*settlementSnapshot, error) {
 	var settled *settlementSnapshot
 	var raw []byte
+	var owner string
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		owner, err = lockSettlementLedger(tx, r.backup.LedgerID())
+		if err != nil {
+			return err
+		}
 		var job model.PendingSettlement
-		err := tx.Clauses(rowLock).Where("request_id = ?", requestID).Take(&job).Error
+		err = tx.Clauses(rowLock).Where("request_id = ?", requestID).Take(&job).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if job.LedgerID == nil || *job.LedgerID != owner {
+			return errors.New("pending settlement does not belong to the connected ledger")
 		}
 		if job.LastError != nil {
 			return fmt.Errorf("settlement needs manual repair: %s", *job.LastError)
@@ -155,7 +205,7 @@ func (r *logRepo) applySettlement(ctx context.Context, requestID string, rowLock
 	if err != nil {
 		if raw != nil && permanentSettlementError(err) {
 			mark := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
-				Where("request_id = ? AND snapshot = ? AND last_error IS NULL", requestID, raw).Update("last_error", err.Error())
+				Where("request_id = ? AND ledger_id = ? AND snapshot = ? AND last_error IS NULL", requestID, owner, raw).Update("last_error", err.Error())
 			if mark.Error != nil {
 				return nil, errors.Join(err, mark.Error)
 			}
@@ -229,7 +279,7 @@ func (r *logRepo) retrySettlements(ctx context.Context) error {
 	for {
 		var ids []string
 		if err := r.db.WithContext(ctx).Model(&model.PendingSettlement{}).
-			Where("request_id > ? AND last_error IS NULL", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
+			Where("ledger_id = (SELECT ledger_id FROM settlement_ledgers WHERE slot = 1) AND request_id > ? AND last_error IS NULL", cursor).Order("request_id").Limit(batchSize).Pluck("request_id", &ids).Error; err != nil {
 			return err
 		}
 		for _, id := range ids {

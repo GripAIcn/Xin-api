@@ -332,6 +332,8 @@ export default function PricingView() {
                             variant="ghost"
                             size="icon-sm"
                             aria-label="删除"
+                            disabled={row.bound_count > 0}
+                            title={row.bound_count > 0 ? '请先更换或解除模型的价格绑定' : '删除价格方案'}
                             className="text-destructive hover:text-destructive"
                             onClick={() => setDeleteTarget(row)}
                           >
@@ -379,7 +381,7 @@ export default function PricingView() {
           <AlertDialogHeader>
             <AlertDialogTitle>确认删除</AlertDialogTitle>
             <AlertDialogDescription>
-              确定要删除价格方案「{deleteTarget?.name}」吗？该方案下的绑定关系将一并解除。
+              确定要删除价格方案「{deleteTarget?.name}」吗？
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

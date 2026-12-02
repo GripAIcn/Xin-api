@@ -202,6 +202,7 @@ export interface ModelChannelEntry {
   channel_status: string // active | disabled | circuit_open
   upstream_model: string
   status: ChannelModelStatus // 模型自身状态
+  routable: boolean
   context_length?: number
   max_output_tokens?: number
   capabilities: string[]

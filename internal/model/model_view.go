@@ -13,6 +13,7 @@ type ModelChannelEntry struct {
 	ChannelStatus   string      `gorm:"column:channel_status" json:"channel_status"`
 	UpstreamModel   string      `gorm:"column:upstream_model" json:"upstream_model"`
 	Status          string      `gorm:"column:status" json:"status"`
+	Routable        bool        `gorm:"column:routable" json:"routable"`
 	ContextLength   *int        `gorm:"column:context_length" json:"context_length,omitempty"`
 	MaxOutputTokens *int        `gorm:"column:max_output_tokens" json:"max_output_tokens,omitempty"`
 	Capabilities    StringArray `gorm:"column:capabilities;type:text[]" json:"capabilities"`

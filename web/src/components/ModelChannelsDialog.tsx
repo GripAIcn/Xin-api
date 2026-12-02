@@ -117,6 +117,7 @@ export default function ModelChannelsDialog({
               <TableHeader>
                 <TableRow>
                   <TableHead className="min-w-[140px]">渠道</TableHead>
+                  <TableHead>路由状态</TableHead>
                   <TableHead className="min-w-[120px]">上游模型名</TableHead>
                   <TableHead className="w-[150px]">模型状态</TableHead>
                   <TableHead className="w-[90px]">渠道状态</TableHead>
@@ -131,7 +132,7 @@ export default function ModelChannelsDialog({
                 {entries.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={9}
+                      colSpan={10}
                       className="h-24 text-center text-muted-foreground"
                     >
                       暂无渠道
@@ -152,6 +153,11 @@ export default function ModelChannelsDialog({
                               {entry.channel_provider}
                             </Badge>
                           </div>
+                        </TableCell>
+                        <TableCell>
+                          <DotBadge tone={entry.routable ? 'success' : 'muted'}>
+                            {entry.routable ? '可路由' : '不可路由'}
+                          </DotBadge>
                         </TableCell>
                         <TableCell>
                           <span className="text-sm text-muted-foreground">

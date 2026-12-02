@@ -57,6 +57,25 @@ func parseDSN(dsn string) (dbName string, adminDSN string) {
 	return
 }
 
+// OpenExistingPostgres connects to the configured database without creating or migrating it.
+func OpenExistingPostgres() (*gorm.DB, error) {
+	newLogger := logger.New(
+		log.New(os.Stdout, "\r\n", log.LstdFlags),
+		logger.Config{
+			SlowThreshold:             time.Second,
+			LogLevel:                  logger.Error,
+			IgnoreRecordNotFoundError: true,
+			ParameterizedQueries:      true,
+			Colorful:                  true,
+		},
+	)
+
+	return gorm.Open(postgres.Open(buildDSN()), &gorm.Config{
+		Logger:         newLogger,
+		TranslateError: true,
+	})
+}
+
 // NewPostgres 初始化 PostgreSQL 连接，自动建库、建表、创建默认管理员账号
 // adminInitPassword 为空时随机生成一次性口令，避免使用硬编码默认密码
 func NewPostgres(usdCNYRate float64, adminInitPassword string) *gorm.DB {
@@ -90,22 +109,7 @@ func NewPostgres(usdCNYRate float64, adminInitPassword string) *gorm.DB {
 	}
 	adminDB.Close()
 
-	// 第二步：通过 GORM 连接目标数据库
-	newLogger := logger.New(
-		log.New(os.Stdout, "\r\n", log.LstdFlags),
-		logger.Config{
-			SlowThreshold:             time.Second,
-			LogLevel:                  logger.Error,
-			IgnoreRecordNotFoundError: true,
-			ParameterizedQueries:      true,
-			Colorful:                  true,
-		},
-	)
-
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger:         newLogger,
-		TranslateError: true,
-	})
+	db, err := OpenExistingPostgres()
 	if err != nil {
 		panic(fmt.Sprintf("连接 PostgreSQL 失败: %v", err))
 	}

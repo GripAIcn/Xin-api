@@ -17,9 +17,10 @@ import (
 // return the original ledger entry, with one debit and one payload for that request.
 func TestPostgresStreamSettlementReplay(t *testing.T) {
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}, &model.PendingSettlement{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}, &model.PendingSettlement{}, &model.SettlementLedger{}); err != nil {
 		t.Fatal(err)
 	}
+	openTestBackup(t, db, nil)
 	user := model.User{Username: "stream-user", Password: "unused", Balance: model.MoneyFromFloat(10), Currency: model.CurrencyCNY}
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatal(err)
@@ -78,9 +79,10 @@ func TestPostgresSettlementRecoversAfterLockAndRestart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := testutil.NewIsolatedPostgres(t)
-			if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}, &model.PendingSettlement{}); err != nil {
+			if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}, &model.PendingSettlement{}, &model.SettlementLedger{}); err != nil {
 				t.Fatal(err)
 			}
+			openTestBackup(t, db, nil)
 			user := model.User{Username: "locked-user", Password: "unused", Balance: model.MoneyFromFloat(10)}
 			if err := db.Create(&user).Error; err != nil {
 				t.Fatal(err)
@@ -180,16 +182,17 @@ func TestPostgresSettlementRecoversAfterLockAndRestart(t *testing.T) {
 func settlementFixture(t *testing.T) (*logRepo, settlementSnapshot) {
 	t.Helper()
 	db := testutil.NewIsolatedPostgres(t)
-	if err := db.AutoMigrate(&model.PendingSettlement{}, &model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}); err != nil {
+	if err := db.AutoMigrate(&model.PendingSettlement{}, &model.User{}, &model.RequestLog{}, &model.BillingRecord{}, &model.RequestPayload{}, &model.SettlementLedger{}); err != nil {
 		t.Fatal(err)
 	}
+	backup := openTestBackup(t, db, nil)
 	user := model.User{Username: "paying-user", Password: "unused", Balance: model.MoneyFromFloat(10)}
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatal(err)
 	}
 	userID, channelID := int64(user.ID), int64(1)
 	entry := model.RequestLog{RequestID: "queued", UserID: &userID, ChannelID: &channelID, Model: "m", LogType: model.LogTypeConsumption, Status: model.LogStatusSuccess, Currency: model.CurrencyCNY}
-	return &logRepo{db: db}, settlementSnapshot{Log: entry, Billing: model.BillingRecord{RequestID: entry.RequestID, UserID: userID, ChannelID: &channelID, Model: entry.Model, Currency: model.CurrencyCNY, SettleCost: model.MoneyFromFloat(1.25)}}
+	return &logRepo{db: db, backup: backup}, settlementSnapshot{Log: entry, Billing: model.BillingRecord{RequestID: entry.RequestID, UserID: userID, ChannelID: &channelID, Model: entry.Model, Currency: model.CurrencyCNY, SettleCost: model.MoneyFromFloat(1.25)}}
 }
 
 func TestPostgresDiagnosticLockCannotRollbackDebit(t *testing.T) {
@@ -230,7 +233,7 @@ func TestPostgresLegacySnapshotRepairsLabelsAndHistoricalMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Create(&model.PendingSettlement{RequestID: s.Log.RequestID, Snapshot: data}).Error; err != nil {
+	if err := db.Create(&model.PendingSettlement{RequestID: s.Log.RequestID, LedgerID: &repo.backup.ledgerID, Snapshot: data}).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -324,7 +327,7 @@ func TestPostgresSettlementKeepsMismatchedSnapshotForRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.db.Create(&model.PendingSettlement{RequestID: snapshot.Log.RequestID, Snapshot: data}).Error; err != nil {
+	if err := repo.db.Create(&model.PendingSettlement{RequestID: snapshot.Log.RequestID, LedgerID: &repo.backup.ledgerID, Snapshot: data}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.retrySettlements(context.Background()); err != nil {

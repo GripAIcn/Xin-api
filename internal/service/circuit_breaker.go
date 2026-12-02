@@ -24,25 +24,21 @@ type ChannelBreaker interface {
 	Record(ctx context.Context, channelID int64, err error)
 }
 
-const (
-	cbFailCountKey   = "cb:%d:fail_count"
-	cbLastFailKey    = "cb:%d:last_fail_time"
-	cbLastSuccessKey = "cb:%d:last_success_time"
-)
-
 // CircuitBreaker Redis 支持的被动式熔断器
 type CircuitBreaker struct {
 	rdb         *redis.Client
 	channelRepo postgresql.ChannelRepo
 	cfg         config.CircuitBreakerConfig
+	ledgerID    string
 }
 
 // NewCircuitBreaker 创建熔断器
-func NewCircuitBreaker(rdb *redis.Client, channelRepo postgresql.ChannelRepo, cfg config.CircuitBreakerConfig) *CircuitBreaker {
+func NewCircuitBreaker(rdb *redis.Client, channelRepo postgresql.ChannelRepo, cfg config.CircuitBreakerConfig, ledgerID string) *CircuitBreaker {
 	return &CircuitBreaker{
 		rdb:         rdb,
 		channelRepo: channelRepo,
 		cfg:         cfg,
+		ledgerID:    ledgerID,
 	}
 }
 
@@ -56,29 +52,31 @@ func (cb *CircuitBreaker) IsHealthy(ctx context.Context, channelID int64) (bool,
 }
 
 // Record 记录请求结果
-// 成功：重置失败计数，更新最后成功时间
+// 成功：重置本账库渠道的连续失败计数
 // 渠道故障递增失败计数；客户端参数错误与请求取消保持原计数。
 func (cb *CircuitBreaker) Record(ctx context.Context, channelID int64, err error) {
 	if ctx.Err() != nil {
 		return
 	}
+	failKey := fmt.Sprintf("xin:ledger:%s:cb:%d:fail_count", cb.ledgerID, channelID)
 	if err == nil {
-		cb.rdb.Del(ctx, fmt.Sprintf(cbFailCountKey, channelID))
-		cb.rdb.Set(ctx, fmt.Sprintf(cbLastSuccessKey, channelID), time.Now().Unix(), 0)
+		cb.rdb.Del(ctx, failKey)
 		return
 	}
 	if !isChannelFailure(err) {
 		return
 	}
 
-	failKey := fmt.Sprintf(cbFailCountKey, channelID)
-	count := cb.rdb.Incr(ctx, failKey).Val()
-	cb.rdb.Set(ctx, fmt.Sprintf(cbLastFailKey, channelID), time.Now().Unix(), 0)
+	count, redisErr := cb.rdb.Incr(ctx, failKey).Result()
+	if redisErr != nil {
+		log.Printf("[CB] count failures for channel %d: %v", channelID, redisErr)
+		return
+	}
 	log.Printf("[CB] channel %d fail count: %d", channelID, count)
 
 	if count >= int64(cb.cfg.FailureThreshold) {
 		log.Printf("[CB] channel %d failure threshold reached, opening circuit", channelID)
-		if updateErr := cb.channelRepo.UpdateStatus(ctx, channelID, model.ChannelStatusCircuitOpen); updateErr != nil {
+		if updateErr := cb.channelRepo.OpenCircuit(ctx, channelID); updateErr != nil {
 			log.Printf("[CB] update channel %d status to circuit_open failed: %v", channelID, updateErr)
 		} else {
 			log.Printf("[CB] channel %d circuit opened (status=circuit_open)", channelID)
@@ -159,36 +157,9 @@ func (cb *CircuitBreaker) RecoveryLoop(ctx context.Context, interval time.Durati
 	}
 }
 
-// recover 扫描 Redis 中记录的熔断渠道，冷却期到期后尝试恢复为 status=active
+// 恢复以账库中的熔断时间为准，也能接手升级前只写入旧 Redis 键的已熔断渠道。
 func (cb *CircuitBreaker) recover(ctx context.Context) {
-	keys, err := cb.rdb.Keys(ctx, "cb:*:last_fail_time").Result()
-	if err != nil {
-		return
-	}
-	for _, key := range keys {
-		var channelID int64
-		fmt.Sscanf(key, "cb:%d:last_fail_time", &channelID)
-		if channelID == 0 {
-			continue
-		}
-		lastFailStr, err := cb.rdb.Get(ctx, key).Result()
-		if err != nil {
-			continue
-		}
-		var lastFailTime int64
-		fmt.Sscanf(lastFailStr, "%d", &lastFailTime)
-		since := time.Since(time.Unix(lastFailTime, 0))
-
-		if since >= cb.cfg.RecoveryInterval {
-			ch, err := cb.channelRepo.GetByID(ctx, channelID)
-			if err != nil || ch == nil || ch.Status != model.ChannelStatusCircuitOpen {
-				continue
-			}
-			if updateErr := cb.channelRepo.UpdateStatus(ctx, channelID, model.ChannelStatusActive); updateErr == nil {
-				log.Printf("[CB] channel %d recovered (status=active)", channelID)
-				cb.rdb.Del(ctx, fmt.Sprintf(cbFailCountKey, channelID))
-				cb.rdb.Del(ctx, key)
-			}
-		}
+	if err := cb.channelRepo.RecoverCircuits(ctx, cb.cfg.RecoveryInterval); err != nil && ctx.Err() == nil {
+		log.Printf("[CB] recover open circuits: %v", err)
 	}
 }

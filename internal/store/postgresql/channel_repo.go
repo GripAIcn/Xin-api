@@ -2,9 +2,12 @@ package postgresql
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"Xin-api/internal/model"
 )
@@ -16,8 +19,8 @@ type ChannelRepo interface {
 	DeleteSoft(ctx context.Context, id int64) error
 	// Update 完整更新渠道信息（常用于管理后台编辑页面整体提交）
 	Update(ctx context.Context, channel *model.Channel) error
-	// UpdateStatus 修改渠道状态 (active-正常 disabled-手动关闭 circuit_open-自动熔断)——常用于健康检查熔断器
-	UpdateStatus(ctx context.Context, id int64, status string) error
+	OpenCircuit(ctx context.Context, id int64) error
+	RecoverCircuits(ctx context.Context, cooldown time.Duration) error
 	// GetByID 根据 ID 查询渠道详情
 	GetByID(ctx context.Context, id int64) (*model.Channel, error)
 	// GetByName 按名称查询未软删的渠道（大小写不敏感），用于判重；不存在返回 (nil, nil)
@@ -72,36 +75,39 @@ func (r *channelRepo) Create(ctx context.Context, channel *model.Channel) error 
 }
 
 // DeleteSoft 软删除渠道，并在同一事务内链式软删其名下全部 models 及其价格方案绑定，避免孤儿数据
-// 顺序：先取模型 id 列表 → 软删绑定 → 软删 models → 软删渠道（绑定清理须在 models 软删之前，否则查不到模型 id）。
 func (r *channelRepo) DeleteSoft(ctx context.Context, id int64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var modelIDs []int64
-		if err := tx.Model(&model.Model{}).Where("channel_id = ?", id).Pluck("id", &modelIDs).Error; err != nil {
+		// 模型写入持有渠道的共享行锁。先删除渠道，再读取已提交的全部子记录。
+		if err := tx.Where("id = ?", id).Delete(&model.Channel{}).Error; err != nil {
 			return err
-		}
-		if len(modelIDs) > 0 {
-			if err := tx.Where("model_id IN ?", modelIDs).Delete(&model.ModelPriceBinding{}).Error; err != nil {
-				return err
-			}
 		}
 		if err := tx.Where("channel_id = ?", id).Delete(&model.Model{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("id = ?", id).Delete(&model.Channel{}).Error
-	})
+		modelIDs := tx.Unscoped().Model(&model.Model{}).Select("id").Where("channel_id = ?", id)
+		return tx.Where("model_id IN (?)", modelIDs).Delete(&model.ModelPriceBinding{}).Error
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 func (r *channelRepo) Update(ctx context.Context, channel *model.Channel) error {
-	// Save 会根据主键 ID 是否存在来自动执行 UPDATE，并且会更新所有字段（包括零值如 status=0）
-	return r.db.WithContext(ctx).Save(channel).Error
+	result := r.db.WithContext(ctx).Model(channel).Select("*").Omit("id", "created_at", "deleted_at").Updates(channel)
+	if result.Error == nil && result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return result.Error
 }
 
-func (r *channelRepo) UpdateStatus(ctx context.Context, id int64, status string) error {
-	rows, err := gorm.G[model.Channel](r.db).Where("id = ?", id).Update(ctx, "status", status)
-	if err != nil || rows == 0 {
-		return err
-	}
-	return nil
+func (r *channelRepo) OpenCircuit(ctx context.Context, id int64) error {
+	return r.db.WithContext(ctx).Model(&model.Channel{}).
+		Where("id = ? AND status = ?", id, model.ChannelStatusActive).
+		Updates(map[string]any{"status": model.ChannelStatusCircuitOpen, "circuit_opened_at": gorm.Expr("CURRENT_TIMESTAMP")}).Error
+}
+
+func (r *channelRepo) RecoverCircuits(ctx context.Context, cooldown time.Duration) error {
+	return r.db.WithContext(ctx).Model(&model.Channel{}).
+		Where("status = ? AND COALESCE(circuit_opened_at, updated_at) <= CURRENT_TIMESTAMP - (? * interval '1 millisecond')",
+			model.ChannelStatusCircuitOpen, cooldown.Milliseconds()).
+		Updates(map[string]any{"status": model.ChannelStatusActive, "circuit_opened_at": nil}).Error
 }
 
 func (r *channelRepo) GetByID(ctx context.Context, id int64) (*model.Channel, error) {
@@ -253,32 +259,36 @@ func (r *channelRepo) GetModelByName(ctx context.Context, channelID int64, name 
 	return &m, nil
 }
 
-// ResolveModelRoute 重新验证路由缓存选出的渠道，并使用同一条 SQL 的 MVCC 快照读取本次转发配置。
-// 当前渠道有绑定时尊重该绑定；未绑定时可借用完全同名模型的启用价格，倍率始终取当前模型。
+// 找到当前渠道的直接绑定，或借用完全同名模型的最新启用方案。
+// 没有启用方案时保留失效的绑定，使调用方能区分配置出错与真正的免费模型。
+const modelRouteFrom = `FROM models routed
+	JOIN channels ch ON ch.id = routed.channel_id AND ch.deleted_at IS NULL AND ch.status = 'active'
+	LEFT JOIN model_price_bindings binding ON binding.id = COALESCE(
+		(SELECT b.id FROM model_price_bindings b WHERE b.model_id = routed.id AND b.deleted_at IS NULL),
+		(SELECT b.id FROM models m
+		 JOIN channels owner ON owner.id = m.channel_id AND owner.deleted_at IS NULL
+		 JOIN model_price_bindings b ON b.model_id = m.id AND b.deleted_at IS NULL
+		 LEFT JOIN model_prices p ON p.id = b.model_price_id
+		 WHERE m.name = routed.name AND m.deleted_at IS NULL
+		 ORDER BY CASE WHEN p.status = 'active' THEN 0 ELSE 1 END, b.id DESC LIMIT 1)
+	)
+	LEFT JOIN model_prices price ON price.id = binding.model_price_id
+	WHERE routed.status = 'active' AND routed.deleted_at IS NULL`
+
+// ResolveModelRoute 在同一份数据库快照中验证候选渠道并读取映射、倍率和单价。
 func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, name string) (*model.ModelRoute, error) {
 	var row struct {
 		model.Channel
 		model.PriceSnapshot
 		UpstreamModel string
+		BindingID     *int64
 		PriceStatus   *string
 	}
 	result := r.db.WithContext(ctx).Raw(`
-		SELECT ch.*, routed.upstream_model, candidate.status AS price_status,
-		       candidate.input_price, candidate.output_price, candidate.cached_input_price, candidate.cache_creation_price,
-		       candidate.currency, CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
-		FROM models routed
-		JOIN channels ch ON ch.id = routed.channel_id AND ch.deleted_at IS NULL AND ch.status = 'active'
-		LEFT JOIN LATERAL (
-			SELECT p.*
-			FROM models m
-			JOIN model_price_bindings b ON b.model_id = m.id AND b.deleted_at IS NULL
-			JOIN model_prices p ON p.id = b.model_price_id
-			WHERE m.name = routed.name AND m.deleted_at IS NULL
-			ORDER BY (m.id = routed.id) DESC, (p.status = 'active') DESC, b.id DESC
-			LIMIT 1
-		) candidate ON true
-		WHERE routed.channel_id = ? AND routed.name = ? AND routed.status = 'active' AND routed.deleted_at IS NULL`,
-		channelID, name).Scan(&row)
+		SELECT ch.*, routed.upstream_model, binding.id AS binding_id, price.status AS price_status,
+		       price.input_price, price.output_price, price.cached_input_price, price.cache_creation_price,
+		       price.currency, CASE WHEN routed.ratio > 0 THEN routed.ratio ELSE 1 END AS ratio
+		`+modelRouteFrom+` AND routed.channel_id = ? AND routed.name = ?`, channelID, name).Scan(&row)
 	if result.Error != nil {
 		return nil, result.Error
 	}
@@ -286,9 +296,9 @@ func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, na
 		return nil, gorm.ErrRecordNotFound
 	}
 	route := &model.ModelRoute{Channel: row.Channel, UpstreamModel: row.UpstreamModel}
-	if row.PriceStatus != nil {
-		if *row.PriceStatus != model.ModelPriceStatusActive {
-			return nil, errors.New("bound price plan is disabled")
+	if row.BindingID != nil {
+		if row.PriceStatus == nil || *row.PriceStatus != model.ModelPriceStatusActive {
+			return nil, ErrPriceUnavailable
 		}
 		route.Price = &row.PriceSnapshot
 	}
@@ -297,50 +307,83 @@ func (r *channelRepo) ResolveModelRoute(ctx context.Context, channelID int64, na
 
 // CreateModel 为渠道新增模型
 func (r *channelRepo) CreateModel(ctx context.Context, m *model.Model) error {
-	return gorm.G[model.Model](r.db).Create(ctx, m)
+	return r.CreateModelWithBinding(ctx, m, nil)
+}
+
+func lockModelChannel(tx *gorm.DB, id int64) error {
+	return tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id").Take(&model.Channel{}, id).Error
 }
 
 // CreateModelWithBinding 为渠道新增模型，并在同一事务内写入价格方案绑定
 func (r *channelRepo) CreateModelWithBinding(ctx context.Context, m *model.Model, modelPriceID *int64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockModelChannel(tx, m.ChannelID); err != nil {
+			return err
+		}
 		if err := tx.Create(m).Error; err != nil {
 			return err
 		}
-		if modelPriceID != nil && *modelPriceID > 0 {
-			if err := tx.Create(&model.ModelPriceBinding{ModelPriceID: *modelPriceID, ModelID: m.ID}).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return setModelPrice(tx, m.ID, modelPriceID)
 	})
 }
 
 // UpdateModel 更新模型（整体保存，允许清空价格等可空字段）
 func (r *channelRepo) UpdateModel(ctx context.Context, m *model.Model) error {
-	return r.db.WithContext(ctx).Save(m).Error
+	return r.UpdateModelWithBinding(ctx, m, nil)
 }
 
 // UpdateModelWithBinding 更新模型，并在同一事务内维护价格方案绑定
 func (r *channelRepo) UpdateModelWithBinding(ctx context.Context, m *model.Model, modelPriceID *int64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Save 全字段更新，保留 models 预留价格列存量值不变
-		if err := tx.Save(m).Error; err != nil {
+		if err := lockModelChannel(tx, m.ChannelID); err != nil {
 			return err
 		}
-		if modelPriceID == nil {
-			return nil // 不改动绑定
+		result := tx.Model(m).Where("channel_id = ?", m.ChannelID).
+			Select("*").Omit("id", "channel_id", "created_at", "deleted_at").Updates(m)
+		if result.Error != nil {
+			return result.Error
 		}
-		// 先软删该模型的既有有效绑定，保证未软删范围内最多一条绑定
-		if err := tx.Where("model_id = ?", m.ID).Delete(&model.ModelPriceBinding{}).Error; err != nil {
-			return err
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
 		}
-		if *modelPriceID > 0 {
-			if err := tx.Create(&model.ModelPriceBinding{ModelPriceID: *modelPriceID, ModelID: m.ID}).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return setModelPrice(tx, m.ID, modelPriceID)
 	})
+}
+
+// 调用方事务已写入并锁定模型。绑定期间共享锁保护方案状态；删价事务先取同一行的排他锁。
+func setModelPrice(tx *gorm.DB, modelID int64, priceID *int64) error {
+	if priceID == nil {
+		return nil
+	}
+	var current int64
+	if err := tx.Model(&model.ModelPriceBinding{}).Where("model_id = ?", modelID).Pluck("model_price_id", &current).Error; err != nil {
+		return err
+	}
+	if *priceID > 0 {
+		var plan model.ModelPrice
+		err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("status").Take(&plan, *priceID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrPriceUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		if current != *priceID && plan.Status != model.ModelPriceStatusActive {
+			return ErrPriceUnavailable
+		}
+	}
+	if current == *priceID {
+		return nil
+	}
+	if current != 0 {
+		if err := tx.Where("model_id = ?", modelID).Delete(&model.ModelPriceBinding{}).Error; err != nil {
+			return err
+		}
+	}
+	if *priceID > 0 {
+		return tx.Create(&model.ModelPriceBinding{ModelID: modelID, ModelPriceID: *priceID}).Error
+	}
+	return nil
 }
 
 // UpdateModelStatus 修改模型状态
@@ -371,6 +414,8 @@ func (r *channelRepo) DeleteModelSoftWithBinding(ctx context.Context, channelID,
 	})
 }
 
+const routableModelsFrom = modelRouteFrom + ` AND (binding.id IS NULL OR price.status = 'active')`
+
 // ListModelChannelRows 查询全部「渠道 × 模型」明细行（JOIN 渠道信息），供模型管理页按逻辑模型名聚合
 // 说明：以 models 为主表，GORM 自动追加 models.deleted_at IS NULL；从表 channels 的软删条件写在 JOIN 内；
 // 价格信息通过 LEFT JOIN 绑定表与价格方案表补充 model_price_id / price_name。
@@ -381,6 +426,7 @@ func (r *channelRepo) ListModelChannelRows(ctx context.Context) ([]model.ModelCh
 		Select("models.name AS name, models.id AS model_id, models.channel_id AS channel_id, " +
 			"channels.name AS channel_name, channels.provider AS channel_provider, channels.status AS channel_status, " +
 			"models.upstream_model AS upstream_model, models.status AS status, " +
+			"models.id IN (SELECT routed.id " + routableModelsFrom + ") AS routable, " +
 			"models.context_length AS context_length, models.max_output_tokens AS max_output_tokens, " +
 			"models.capabilities AS capabilities, models.ratio AS ratio, " +
 			"bindings.model_price_id AS model_price_id, prices.name AS price_name").
@@ -393,21 +439,13 @@ func (r *channelRepo) ListModelChannelRows(ctx context.Context) ([]model.ModelCh
 }
 
 // ListEnabledModels 查询对外可用的逻辑模型名（按名称去重），供数据面 GET /v1/models 使用。
-// 判定与 ListActiveByModel 保持一致：模型 active + 渠道 active + 双方未软删。
+// 只列出至少有一条可用路由的模型，失效或缺失的绑定阻止该渠道转发。
 // 说明：按 createdAt 升序取出全部可用「渠道 × 模型」行后在 Go 内按名称去重，
 // 首条即该逻辑模型的最早创建时间；避免 MIN(created_at) 聚合结果在不同数据库驱动下类型不一致。
 func (r *channelRepo) ListEnabledModels(ctx context.Context) ([]model.EnabledModelInfo, error) {
 	rows := make([]model.EnabledModelInfo, 0)
-	err := r.db.WithContext(ctx).
-		Table("models AS m").
-		Select("m.name AS name, m.created_at AS created_at").
-		Joins("JOIN channels c ON c.id = m.channel_id").
-		Where("m.deleted_at IS NULL").
-		Where("m.status = ?", model.ModelStatusActive).
-		Where("c.deleted_at IS NULL").
-		Where("c.status = ?", model.ChannelStatusActive).
-		Order("m.name ASC, m.created_at ASC").
-		Scan(&rows).Error
+	err := r.db.WithContext(ctx).Raw(`SELECT routed.name, routed.created_at ` + routableModelsFrom + `
+		ORDER BY routed.name ASC, routed.created_at ASC`).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

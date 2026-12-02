@@ -29,7 +29,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 	apiKeyHandler := handler.NewApiKeyHandler(apiKeyRepo)
 	channelRepo := postgresql.NewChannelRepo(db)
 	modelPriceRepo := postgresql.NewModelPriceRepo(db)
-	channelHandler := handler.NewChannelHandler(channelRepo, modelPriceRepo, rdb)
+	channelHandler := handler.NewChannelHandler(channelRepo, rdb, backup.LedgerID())
 	modelPriceHandler := handler.NewModelPriceHandler(modelPriceRepo)
 	exchangeRateRepo := postgresql.NewExchangeRateRepo(db)
 	exchangeRateHandler := handler.NewExchangeRateHandler(exchangeRateRepo)
@@ -144,7 +144,7 @@ func SetupRouter(r *gin.Engine, db *gorm.DB, cfg config.Config,
 		inboundRegistry := inbound.NewRegistry()
 		chatHandler := handler.NewChatHandler(
 			channelRepo,
-			rdb,
+			rdb, backup.LedgerID(),
 			cfg.Cache.ChannelExpireTime,
 			channelRouter, breaker, streamProxy,
 			adapterGroup,

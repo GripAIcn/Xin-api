@@ -57,7 +57,7 @@ func newChannelModelsTestDB(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	if err := db.AutoMigrate(&testChannel{}, &testModel{}); err != nil {
+	if err := db.AutoMigrate(&testChannel{}, &testModel{}, &model.ModelPriceBinding{}, &model.ModelPrice{}); err != nil {
 		t.Fatalf("迁移渠道/模型表失败: %v", err)
 	}
 	return db

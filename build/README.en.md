@@ -156,7 +156,9 @@ docker volume inspect xin-api_postgres_data
 
 ### Upgrading settlement recovery
 
-Gateways for one PostgreSQL ledger share the UUID stored in `settlement_ledgers`. Redis backup entries are scoped to this UUID and checked against the destination database during recovery. Keep the UUID for disaster recovery of the same ledger. When cloning a database as an independent environment, run `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1` in the copy before starting its gateway. Give the copy a separate Redis logical database for other caches.
+Each PostgreSQL ledger stores its UUID in `settlement_ledgers`. Gateways for the same ledger share it. Foreground enqueue, Redis handoff, and the final PostgreSQL debit verify ownership. Keep the UUID when restoring the same ledger for disaster recovery. For an independent full clone, keep all gateways stopped on the copy, run `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1`, then start the upgraded gateway. The copy retains source-ledger jobs for inspection and processes only its own. Older gateways lack this check.
+
+Pending PostgreSQL rows from earlier versions, including old writers during a rolling upgrade, can have a null ledger ID. The upgraded gateway retains them and logs their count at startup. After retiring all old instances, list the remaining rows with `SELECT request_id FROM pending_settlements WHERE ledger_id IS NULL`. On the original ledger or its disaster-recovery replacement, verify ownership against gateway logs or billing records. Claim each verified row with `docker compose exec app ./xin-api claim-legacy-pg-settlement LEDGER_UUID REQUEST_ID`. In an independent copy, leave the source ledger's historical jobs for the source to process. For a backup predating `settlement_ledgers`, startup generates a UUID and keeps historical jobs pending verification.
 
 Records in the legacy Redis hash `xin:billing:pending_settlements` have no ledger identity. Stop the older gateways that consume this hash during upgrade. The new gateway reports outstanding legacy entries on startup and retains them for individual assignment.
 

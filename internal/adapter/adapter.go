@@ -63,6 +63,12 @@ type ProviderAdapter interface {
 	UpstreamModelsRequest(apiKey string) *UpstreamRequest
 }
 
+// StreamUsageTrailer 在供应商已结束生成、可能另发最终用量时为真。
+// 流在此状态下正常 EOF 也算成功；没有结束生成的 EOF 仍视为中断。
+type StreamUsageTrailer interface {
+	AwaitingStreamUsage() bool
+}
+
 // RawRequestBuilder 可选能力：入站协议与上游协议一致时，直接复用客户端原始请求体
 // 归一化为 OpenAI Chat 会丢失协议私有字段（如 Messages 的 cache_control / metadata），
 // 因此协议同构的链路走原样透传，仅改写 model 与鉴权头

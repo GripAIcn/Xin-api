@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/bytedance/gopkg/util/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
+	"gorm.io/gorm"
 
 	"Xin-api/internal/form"
 	"Xin-api/internal/model"
@@ -172,6 +174,10 @@ func (h *ModelPriceHandler) UpdatePrice(c *gin.Context) {
 	}
 
 	if err := h.priceRepo.Update(ctx, p); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.AdminFail(c, response.NotFound)
+			return
+		}
 		logger.Error(ctx, "update model price failed: %v", err)
 		response.AdminFail(c, response.InternalError)
 		return
@@ -205,6 +211,10 @@ func (h *ModelPriceHandler) UpdatePriceStatus(c *gin.Context) {
 	}
 
 	if err := h.priceRepo.UpdateStatus(ctx, id, req.Status); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.AdminFail(c, response.NotFound)
+			return
+		}
 		logger.Error(ctx, "update model price status failed: %v", err)
 		response.AdminFail(c, response.InternalError)
 		return
@@ -222,20 +232,16 @@ func (h *ModelPriceHandler) DeletePrice(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	p, err := h.priceRepo.GetByID(ctx, id)
-	if err != nil {
-		logger.Error(ctx, "get model price failed: %v", err)
-		response.AdminFail(c, response.InternalError)
-		return
-	}
-	if p == nil {
-		response.AdminFail(c, response.NotFound)
-		return
-	}
-
 	if err := h.priceRepo.Delete(ctx, id); err != nil {
-		logger.Error(ctx, "delete model price failed: %v", err)
-		response.AdminFail(c, response.InternalError)
+		switch {
+		case errors.Is(err, postgresql.ErrPriceInUse):
+			response.AdminFailMsg(c, response.Conflict, "请先更换或解除模型的价格绑定")
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			response.AdminFail(c, response.NotFound)
+		default:
+			logger.Error(ctx, "delete model price failed: %v", err)
+			response.AdminFail(c, response.InternalError)
+		}
 		return
 	}
 

@@ -123,10 +123,9 @@ func (p *StreamProxy) Forward(
 		}
 		return &ForwardResult{StatusCode: http.StatusBadGateway, LatencyMs: latency}, err
 	}
-	defer resp.Body.Close()
-
 	// 非 200 状态码视为上游错误；不在此处写出响应，交由调用方决定是否重试/透传
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		respBody, _ := io.ReadAll(resp.Body)
 		result := &ForwardResult{
 			StatusCode:    resp.StatusCode,
@@ -145,6 +144,7 @@ func (p *StreamProxy) Forward(
 	}
 
 	// 非流式：读取完整响应并转换
+	defer resp.Body.Close()
 	// Client 已关闭整段超时，此处按 requestTimeout 给响应体读取单独兜底，避免上游只回 header 时挂死
 	readCtx, cancelRead := context.WithTimeout(c.Request.Context(), p.requestTimeout)
 	defer cancelRead()
@@ -212,11 +212,6 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 	}
 
 	reader := bufio.NewReader(resp.Body)
-	// stop 通知读协程退出：客户端断开 / 写出失败 / 静默超时时不再等上游。
-	// Forward 返回时会关闭 resp.Body，正在阻塞的读取随之结束
-	stop := make(chan struct{})
-	defer close(stop)
-
 	type readEvent struct {
 		event []byte
 		err   error
@@ -226,11 +221,7 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		defer close(events)
 		for {
 			event, err := readSSEEvent(reader)
-			select {
-			case events <- readEvent{event: event, err: err}:
-			case <-stop:
-				return
-			}
+			events <- readEvent{event: event, err: err}
 			if err != nil {
 				return
 			}
@@ -259,9 +250,33 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		idleCh = idleTimer.C
 	}
 
+	// Gemini 的候选结束后可另发用量；尾部等待使用绝对期限，保活事件不会延长它。
+	trailer, _ := adpt.(adapter.StreamUsageTrailer)
+	var trailerDeadline <-chan time.Time
+	var trailerExpired bool
 	var firstChunkWritten bool
 	var writeAborted bool
 	var streamErr error
+	defer func() {
+		// Close 立即中断上游 I/O。读取协程仍交出已经读到的事件（含 bufio 缓冲）；
+		// 即使下游写失败或请求被停机取消，也按供应商顺序采集这些用量，只结算一次。
+		if !trailerExpired {
+			resp.Body.Close()
+		}
+		// The idle deadline can race with an already queued usage event.
+		terminal := streamErr != nil && !errors.Is(streamErr, context.DeadlineExceeded)
+		for ev := range events {
+			if result.streamDone || terminal || len(ev.event) == 0 {
+				continue
+			}
+			converted, err := adpt.ConvertStreamChunk(ev.event, externalModel)
+			if err != nil {
+				terminal = true
+				continue
+			}
+			_, _ = encodeStreamEvents(converted, nil, result)
+		}
+	}()
 	var captured bytes.Buffer
 	capture := func(event []byte) {
 		if captureResponseBody && captured.Len() < maxCapturedResponseBytes {
@@ -281,6 +296,11 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			ev = r
 		case <-c.Request.Context().Done():
 			return false
+		case <-trailerDeadline:
+			trailerExpired = true
+			trailerDeadline = nil
+			resp.Body.Close()
+			return true
 		case <-tickCh:
 			if time.Since(lastWriteAt) < p.keepaliveInt {
 				return true // 仍有数据在流动，无需补保活
@@ -296,29 +316,46 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			return false
 		}
 
+		var converted []byte
+		var err error
 		if len(ev.event) > 0 {
-			converted, err := adpt.ConvertStreamChunk(ev.event, externalModel)
+			converted, err = adpt.ConvertStreamChunk(ev.event, externalModel)
 			if err != nil {
 				streamErr = err
 				return false
 			}
-			encoded, err := encodeStreamEvents(converted, encoder, result)
-			if err != nil {
-				streamErr = err
+		}
+		if trailer != nil && trailer.AwaitingStreamUsage() {
+			if ev.err == io.EOF || (trailerExpired && ev.err != nil) {
+				converted = append(converted, "data: [DONE]\n\n"...)
+			} else if trailerDeadline == nil && !trailerExpired {
+				wait := p.requestTimeout
+				if p.idleTimeout > 0 && (wait <= 0 || p.idleTimeout < wait) {
+					wait = p.idleTimeout
+				}
+				if wait <= 0 {
+					wait = 5 * time.Second
+				}
+				trailerDeadline = time.After(wait)
+				idleCh = nil
+			}
+		}
+		encoded, err := encodeStreamEvents(converted, encoder, result)
+		if err != nil {
+			streamErr = err
+			return false
+		}
+		if len(encoded) > 0 {
+			if !firstChunkWritten {
+				firstChunkWritten = true
+				result.TTFTMs = time.Since(start).Milliseconds()
+			}
+			capture(encoded)
+			if _, err := w.Write(encoded); err != nil {
+				writeAborted = true
 				return false
 			}
-			if len(encoded) > 0 {
-				if !firstChunkWritten {
-					firstChunkWritten = true
-					result.TTFTMs = time.Since(start).Milliseconds()
-				}
-				capture(encoded)
-				if _, err := w.Write(encoded); err != nil {
-					writeAborted = true
-					return false
-				}
-				lastWriteAt = time.Now()
-			}
+			lastWriteAt = time.Now()
 		}
 		if result.streamDone {
 			return false

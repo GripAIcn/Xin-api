@@ -324,13 +324,13 @@ func TestGeminiConvertStreamFunctionCall(t *testing.T) {
 		t.Fatalf("chunk id changed: %q vs %q", id, got)
 	}
 
-	// 有函数调用时 finish_reason 为 tool_calls，并追加 [DONE]
+	// 有函数调用时 finish_reason 为 tool_calls，先保留尾部用量的位置
 	s3 := string(out3)
 	if !strings.Contains(s3, `"finish_reason":"tool_calls"`) {
 		t.Fatalf("chunk3 = %s", s3)
 	}
-	if !strings.Contains(s3, "[DONE]") {
-		t.Fatalf("chunk3 missing [DONE]: %s", s3)
+	if strings.Contains(s3, "[DONE]") || !ad.(StreamUsageTrailer).AwaitingStreamUsage() {
+		t.Fatalf("closed before trailing usage: %s", s3)
 	}
 }
 

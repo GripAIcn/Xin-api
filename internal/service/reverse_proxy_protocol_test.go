@@ -138,3 +138,109 @@ func TestStreamFailureEncodedInClientProtocol(t *testing.T) {
 		})
 	}
 }
+
+// The gateway has read the whole upstream stream while its first client write is
+// blocked. Shutdown can cancel the request, or closing the socket can fail Write.
+type blockedStreamWriter struct {
+	*closeNotifyRecorder
+	upstreamRead <-chan struct{}
+	stop         func()
+	failWrite    bool
+	writes       int
+}
+
+func (w *blockedStreamWriter) Write(data []byte) (int, error) {
+	w.writes++
+	<-w.upstreamRead
+	w.stop()
+	if w.failWrite {
+		return 0, io.ErrClosedPipe
+	}
+	return w.closeNotifyRecorder.Write(data)
+}
+
+type signalEOF struct{ done chan struct{} }
+
+func (s signalEOF) Read([]byte) (int, error) {
+	close(s.done)
+	return 0, io.EOF
+}
+
+func TestShutdownPreservesReadAheadUsageWithBlockedClient(t *testing.T) {
+	for _, failWrite := range []bool{false, true} {
+		name := "request cancelled"
+		if failWrite {
+			name = "socket closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			upstreamRead := make(chan struct{})
+			stream := streamResponse(
+				`{"choices":[{"delta":{"content":"output"}}]}`,
+				`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":42}}`,
+				"[DONE]",
+			)
+			stream.Body = io.NopCloser(io.MultiReader(stream.Body, signalEOF{upstreamRead}))
+			_, recorder := newTestContext()
+			reqCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			writer := &blockedStreamWriter{closeNotifyRecorder: recorder, upstreamRead: upstreamRead, failWrite: failWrite}
+			writer.stop = func() {
+				if !failWrite {
+					cancel()
+					close(recorder.ch)
+				}
+			}
+			ctx, _ := gin.CreateTestContext(writer)
+			ctx.Request = httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/", nil)
+
+			res, err := NewStreamProxy(time.Second, 0, 0).forwardStream(ctx, stream, adapter.NewOpenAIAdapter(), "test", pingEncoder, false)
+			if err != nil || !res.IsCancelled || !res.HasUsage || res.InputTokens != 12 || res.OutputTokens != 42 || writer.writes != 1 {
+				t.Fatalf("usage after shutdown = %+v, writes=%d, err=%v", res, writer.writes, err)
+			}
+		})
+	}
+}
+
+func TestGeminiUsageBeforeWithAndAfterStop(t *testing.T) {
+	const usage = `"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":90,"totalTokenCount":105}`
+	const stop = `"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}]`
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{"before", []string{"{" + usage + "}", "{" + stop + "}"}},
+		{"with", []string{"{" + stop + "," + usage + "}"}},
+		{"after", []string{"{" + stop + "}", "{" + usage + "}"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, w := newTestContext()
+			res, err := NewStreamProxy(time.Second, 0, time.Second).forwardStream(ctx, streamResponse(tc.events...), adapter.NewGeminiAdapter(), "test", nil, false)
+			if err != nil || res.InputTokens != 12 || res.OutputTokens != 93 || res.ReasoningTokens != 90 || !res.HasUsage {
+				t.Fatalf("Gemini final result=%+v, err=%v", res, err)
+			}
+			body := w.Body.String()
+			if !strings.Contains(body, `"completion_tokens":93`) || strings.Count(body, "[DONE]") != 1 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+				t.Fatalf("terminal usage not delivered before DONE: %s", body)
+			}
+		})
+	}
+}
+
+func TestGeminiStopWithNoTrailerOrEOFCompletesWithinDeadline(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	go func() {
+		io.WriteString(writer, "data: "+`{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}]}`+"\n\n")
+	}()
+	// A proxy that leaves SSE open after STOP must not hang clients even with the
+	// general stream idle watchdog disabled.
+	timeout := 75 * time.Millisecond
+	ctx, w := newTestContext()
+	deadline, cancel := context.WithTimeout(ctx.Request.Context(), 2*time.Second)
+	defer cancel()
+	ctx.Request = ctx.Request.WithContext(deadline)
+	res, err := NewStreamProxy(timeout, 0, 0).forwardStream(ctx, &http.Response{Body: reader}, adapter.NewGeminiAdapter(), "test", nil, false)
+	if err != nil || res.IsCancelled || res.FinishReason != "stop" || strings.Count(w.Body.String(), "[DONE]") != 1 {
+		t.Fatalf("Gemini STOP did not complete: result=%+v body=%s err=%v", res, w.Body, err)
+	}
+}

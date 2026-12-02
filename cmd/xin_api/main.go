@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"Xin-api/config"
 	"Xin-api/internal/middleware"
@@ -26,8 +28,54 @@ import (
 )
 
 func main() {
-	cfg := config.Load()
+	if err := run(config.Load(), os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(cfg *config.Config, args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "claim-legacy-settlement", "claim-legacy-pg-settlement":
+			return runClaim(cfg, args)
+		default:
+			return fmt.Errorf("unknown command: %s", args[0])
+		}
+	}
 	runGateway(cfg, ":"+cfg.Server.Port)
+	return nil
+}
+
+func runClaim(cfg *config.Config, args []string) error {
+	if len(args) != 3 || strings.TrimSpace(args[2]) == "" {
+		return fmt.Errorf("usage: xin-api %s LEDGER_UUID REQUEST_ID", args[0])
+	}
+	id, err := uuid.Parse(args[1])
+	if err != nil {
+		return fmt.Errorf("invalid ledger UUID: %w", err)
+	}
+	db, err := postgresql.OpenExistingPostgres()
+	if err != nil {
+		return err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	defer sqlDB.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if args[0] == "claim-legacy-pg-settlement" {
+		err = postgresql.ClaimLegacyPGSettlement(ctx, db, id.String(), args[2])
+	} else {
+		rdb := storeRedis.OpenRedisClient(cfg.Redis)
+		defer rdb.Close()
+		err = postgresql.ClaimLegacySettlement(ctx, db, rdb, id.String(), args[2])
+	}
+	if err == nil {
+		log.Printf("legacy settlement %s queued for recovery", args[2])
+	}
+	return err
 }
 
 func runGateway(cfg *config.Config, addr string) {
@@ -40,23 +88,11 @@ func runGateway(cfg *config.Config, addr string) {
 	if err != nil {
 		log.Fatalf("open settlement backup: %v", err)
 	}
-	if len(os.Args) > 1 && os.Args[1] == "claim-legacy-settlement" {
-		if len(os.Args) != 4 {
-			log.Fatal("usage: xin-api claim-legacy-settlement LEDGER_UUID REQUEST_ID")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := backup.ClaimLegacySettlement(ctx, os.Args[2], os.Args[3]); err != nil {
-			log.Fatalf("claim legacy settlement: %v", err)
-		}
-		log.Printf("legacy settlement %s queued for recovery", os.Args[3])
-		return
-	}
 
 	// 4. 数据面组件初始化
 	channelRepo := postgresql.NewChannelRepo(db)
 
-	breaker := service.NewCircuitBreaker(rdb, channelRepo, cfg.CircuitBreaker)
+	breaker := service.NewCircuitBreaker(rdb, channelRepo, cfg.CircuitBreaker, backup.LedgerID())
 
 	// 启动熔断恢复协程
 	workerCtx, cancelWorkers := context.WithCancel(context.Background())

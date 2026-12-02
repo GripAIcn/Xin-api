@@ -11,10 +11,11 @@ import (
 	"Xin-api/config"
 )
 
-func NewRedisClient(cfg config.RedisConfig) *redis.Client {
+// OpenRedisClient constructs a client. Connections open on first use.
+func OpenRedisClient(cfg config.RedisConfig) *redis.Client {
 	addr := fmt.Sprintf("%s:%s", cfg.Host, cfg.Port)
 
-	rdb := redis.NewClient(&redis.Options{
+	return redis.NewClient(&redis.Options{
 		Addr:         addr,
 		Password:     cfg.Password,
 		DB:           cfg.DB,
@@ -24,6 +25,11 @@ func NewRedisClient(cfg config.RedisConfig) *redis.Client {
 		WriteTimeout: 3 * time.Second,
 	})
 
+}
+
+func NewRedisClient(cfg config.RedisConfig) *redis.Client {
+	rdb := OpenRedisClient(cfg)
+	addr := rdb.Options().Addr
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

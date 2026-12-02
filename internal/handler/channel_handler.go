@@ -32,20 +32,20 @@ func roundRatio(v float64) float64 {
 
 type ChannelHandler struct {
 	channelRepo         postgresql.ChannelRepo
-	priceRepo           postgresql.ModelPriceRepo
 	channelTester       *service.ChannelTester
 	channelModelFetcher *service.ChannelModelFetcher
 	redis               *redis.Client
+	ledgerID            string
 	validate            *validator.Validate
 }
 
-func NewChannelHandler(repo postgresql.ChannelRepo, priceRepo postgresql.ModelPriceRepo, rdb *redis.Client) *ChannelHandler {
+func NewChannelHandler(repo postgresql.ChannelRepo, rdb *redis.Client, ledgerID string) *ChannelHandler {
 	return &ChannelHandler{
 		channelRepo:         repo,
-		priceRepo:           priceRepo,
 		channelTester:       service.NewChannelTester(repo),
 		channelModelFetcher: service.NewChannelModelFetcher(repo),
 		redis:               rdb,
+		ledgerID:            ledgerID,
 		validate:            validator.New(),
 	}
 }
@@ -145,6 +145,10 @@ func (h *ChannelHandler) UpdateChannel(c *gin.Context) {
 	}
 
 	if err := h.channelRepo.Update(c.Request.Context(), channel); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.AdminFail(c, response.NotFound)
+			return
+		}
 		logger.Error(c.Request.Context(), "update channel failed: %v", err)
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
 			response.AdminFailMsg(c, response.Conflict, channelNameConflictMsg)
@@ -209,7 +213,10 @@ func (h *ChannelHandler) ListModels(c *gin.Context) {
 
 // invalidateChannelCache 清除全部渠道缓存
 func (h *ChannelHandler) invalidateChannelCache(ctx context.Context) {
-	pattern := "xin:channels:active:*"
+	if h.redis == nil || h.ledgerID == "" {
+		return
+	}
+	pattern := activeChannelKey(h.ledgerID, "*")
 	iter := h.redis.Scan(ctx, 0, pattern, 0).Iterator()
 	for iter.Next(ctx) {
 		h.redis.Del(ctx, iter.Val())
@@ -298,20 +305,6 @@ func (h *ChannelHandler) CreateChannelModel(c *gin.Context) {
 		status = model.ModelStatusActive
 	}
 
-	// 若提交了有效价格方案 id，先校验其存在
-	if req.ModelPriceID != nil && *req.ModelPriceID > 0 {
-		exists, err := h.priceRepo.Exists(ctx, *req.ModelPriceID)
-		if err != nil {
-			logger.Error(ctx, "check model price exists failed: %v", err)
-			response.AdminFail(c, response.InternalError)
-			return
-		}
-		if !exists {
-			response.AdminFail(c, response.InvalidParams)
-			return
-		}
-	}
-
 	// 未填倍率时默认 1（含已选择计价表的情况）
 	ratio := defaultModelRatio
 	if req.Ratio != nil {
@@ -330,12 +323,20 @@ func (h *ChannelHandler) CreateChannelModel(c *gin.Context) {
 	}
 
 	if err := h.channelRepo.CreateModelWithBinding(ctx, m, req.ModelPriceID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.AdminFail(c, response.NotFound)
+			return
+		}
+		if errors.Is(err, postgresql.ErrPriceUnavailable) {
+			response.AdminFailMsg(c, response.InvalidParams, "价格方案已禁用或不存在，请重新选择")
+			return
+		}
 		logger.Error(ctx, "create channel model failed: %v", err)
 		response.AdminFail(c, response.InvalidParams)
 		return
 	}
 
-	h.invalidateModelCache(ctx)
+	h.invalidateChannelCache(ctx)
 	response.AdminSuccess(c, m)
 }
 
@@ -410,20 +411,6 @@ func (h *ChannelHandler) UpdateChannelModel(c *gin.Context) {
 		}
 	}
 
-	// 若提交了有效价格方案 id，先校验其存在
-	if req.ModelPriceID != nil && *req.ModelPriceID > 0 {
-		exists, err := h.priceRepo.Exists(ctx, *req.ModelPriceID)
-		if err != nil {
-			logger.Error(ctx, "check model price exists failed: %v", err)
-			response.AdminFail(c, response.InternalError)
-			return
-		}
-		if !exists {
-			response.AdminFail(c, response.InvalidParams)
-			return
-		}
-	}
-
 	m.Name = req.Name
 	m.UpstreamModel = req.UpstreamModel
 	m.ContextLength = req.ContextLength
@@ -442,12 +429,20 @@ func (h *ChannelHandler) UpdateChannelModel(c *gin.Context) {
 	}
 
 	if err := h.channelRepo.UpdateModelWithBinding(ctx, m, req.ModelPriceID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.AdminFail(c, response.NotFound)
+			return
+		}
+		if errors.Is(err, postgresql.ErrPriceUnavailable) {
+			response.AdminFailMsg(c, response.InvalidParams, "价格方案已禁用或不存在，请重新选择")
+			return
+		}
 		logger.Error(ctx, "update channel model failed: %v", err)
 		response.AdminFail(c, response.InternalError)
 		return
 	}
 
-	h.invalidateModelCache(ctx)
+	h.invalidateChannelCache(ctx)
 	response.AdminSuccess(c, m)
 }
 
@@ -480,7 +475,7 @@ func (h *ChannelHandler) DeleteChannelModel(c *gin.Context) {
 		return
 	}
 
-	h.invalidateModelCache(ctx)
+	h.invalidateChannelCache(ctx)
 	response.AdminSuccessMsg(c, "模型删除成功")
 }
 
@@ -518,7 +513,7 @@ func (h *ChannelHandler) UpdateChannelModelStatus(c *gin.Context) {
 		return
 	}
 
-	h.invalidateModelCache(ctx)
+	h.invalidateChannelCache(ctx)
 
 	m.Status = req.Status
 	response.AdminSuccess(c, m)
@@ -549,17 +544,6 @@ func (h *ChannelHandler) FetchUpstreamModels(c *gin.Context) {
 	}
 
 	response.AdminSuccess(c, ids)
-}
-
-// invalidateModelCache 清除渠道与模型映射相关缓存
-func (h *ChannelHandler) invalidateModelCache(ctx context.Context) {
-	patterns := []string{"xin:channels:active:*", "xin:modelmap:*"}
-	for _, pattern := range patterns {
-		iter := h.redis.Scan(ctx, 0, pattern, 0).Iterator()
-		for iter.Next(ctx) {
-			h.redis.Del(ctx, iter.Val())
-		}
-	}
 }
 
 // parsePathInt64 解析路径中的整型参数

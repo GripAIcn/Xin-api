@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"Xin-api/internal/model"
 	"Xin-api/internal/testutil"
@@ -200,13 +201,13 @@ func TestRedisLegacySettlementRequiresExplicitLedgerAndRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := b.backup.ClaimLegacySettlement(ctx, a.backup.ledgerID, requestID); err == nil {
+	if err := ClaimLegacySettlement(ctx, b.db, client, a.backup.ledgerID, requestID); err == nil {
 		t.Fatal("claimed legacy settlement with mismatched target ledger")
 	}
-	if err := a.backup.ClaimLegacySettlement(ctx, a.backup.ledgerID, requestID); err != nil {
+	if err := ClaimLegacySettlement(ctx, a.db, client, a.backup.ledgerID, requestID); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.backup.ClaimLegacySettlement(ctx, b.backup.ledgerID, requestID); !errors.Is(err, redis.Nil) {
+	if err := ClaimLegacySettlement(ctx, b.db, client, b.backup.ledgerID, requestID); !errors.Is(err, redis.Nil) {
 		t.Fatalf("legacy request could be claimed twice: %v", err)
 	}
 	if err := a.backup.restore(ctx, a.db); err != nil {
@@ -215,5 +216,159 @@ func TestRedisLegacySettlementRequiresExplicitLedgerAndRequest(t *testing.T) {
 	var job model.PendingSettlement
 	if err := a.db.First(&job, "request_id = ?", requestID).Error; err != nil || !bytes.Equal(job.Snapshot, data) {
 		t.Fatalf("original snapshot not preserved: err=%v", err)
+	}
+}
+
+func TestClonedPendingSettlementsKeepTheirOriginalOwner(t *testing.T) {
+	ctx := context.Background()
+	client := settlementTestRedis(t)
+	source := backupTestLedger(t, client)
+	clone := backupTestLedger(t, client)
+	userID := int64(1)
+	for _, repo := range []*logRepo{source, clone} {
+		user := model.User{ID: 1, Username: "subscriber", Password: "unused", Balance: model.MoneyFromFloat(10)}
+		if err := repo.db.Create(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func(id string) settlementSnapshot {
+		return settlementSnapshot{
+			Log:     model.RequestLog{RequestID: id, UserID: &userID, Model: "m", LogType: model.LogTypeConsumption, Status: model.LogStatusSuccess},
+			Billing: model.BillingRecord{RequestID: id, UserID: userID, Model: "m", Currency: model.CurrencyCNY, SettleCost: model.MoneyFromFloat(1.25)},
+		}
+	}
+	recovered := snapshot("redis-handoff")
+	_ = source.backup.store(ctx, &recovered, errors.New("database temporarily unavailable"))
+	if err := source.backup.restore(ctx, source.db); err != nil {
+		t.Fatal(err)
+	}
+	// Block the balance update so a normal foreground request also leaves a PG job.
+	lock := source.db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("SELECT id FROM users FOR UPDATE").Error; err != nil {
+		t.Fatal(err)
+	}
+	s := snapshot("foreground")
+	limited, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	err := source.CreateWithBilling(limited, &s.Log, &s.Billing, nil)
+	cancel()
+	if err == nil {
+		t.Fatal("foreground debit should have timed out")
+	}
+	if err := lock.Rollback().Error; err != nil {
+		t.Fatal(err)
+	}
+	// Legacy writers omit the owner; this is also the representation after adding a nullable column.
+	legacy := snapshot("unowned")
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.db.Exec("INSERT INTO pending_settlements(request_id,snapshot) VALUES (?,?)", legacy.Log.RequestID, raw).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// A full clone includes the pending rows and the source ledger identity.
+	var jobs []model.PendingSettlement
+	if err := source.db.Find(&jobs).Error; err != nil || len(jobs) != 3 {
+		t.Fatalf("pending=%v, err=%v", jobs, err)
+	}
+	if err := clone.db.Create(&jobs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := clone.db.Exec("UPDATE settlement_ledgers SET ledger_id = ? WHERE slot=1", source.backup.LedgerID()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := clone.db.Exec("UPDATE settlement_ledgers SET ledger_id=gen_random_uuid() WHERE slot=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	clone.backup = openTestBackup(t, clone.db, client)
+	if err := clone.retrySettlements(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range jobs {
+		// The debit transaction must still reject a stale recovery worker that already listed the job.
+		if _, err := clone.applySettlement(ctx, job.RequestID, clause.Locking{Strength: "UPDATE"}); err == nil {
+			t.Fatalf("clone accepted job %s", job.RequestID)
+		}
+	}
+
+	checkBalance := func(repo *logRepo, want string) {
+		t.Helper()
+		var user model.User
+		if err := repo.db.First(&user, userID).Error; err != nil {
+			t.Fatal(err)
+		}
+		requireMoney(t, user.Balance, want)
+	}
+	checkBalance(clone, "10")
+	if err := ClaimLegacyPGSettlement(ctx, clone.db, clone.backup.LedgerID(), recovered.Log.RequestID); err == nil {
+		t.Fatal("claim reassigned an already-owned row")
+	}
+	if err := ClaimLegacyPGSettlement(ctx, clone.db, source.backup.LedgerID(), legacy.Log.RequestID); err == nil {
+		t.Fatal("claimed an unowned row against the wrong ledger")
+	}
+	if err := source.retrySettlements(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkBalance(source, "7.5")
+	if err := ClaimLegacyPGSettlement(ctx, source.db, source.backup.LedgerID(), legacy.Log.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := source.retrySettlements(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBalance(source, "6.25")
+
+	// Local traffic still works in the independent copy while foreign and unowned jobs remain intact.
+	local := snapshot("new-request")
+	if err := clone.CreateWithBilling(ctx, &local.Log, &local.Billing, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkBalance(clone, "8.75")
+	var kept int64
+	if err := clone.db.Model(&model.PendingSettlement{}).Count(&kept).Error; err != nil || kept != 3 {
+		t.Fatalf("retained jobs=%d err=%v", kept, err)
+	}
+
+	// A copied row and a local Redis job can share an ID. Keep that Redis job for
+	// investigation while still transferring and acknowledging unrelated jobs.
+	stored := snapshot("local-redis")
+	_ = clone.backup.store(ctx, &stored, errors.New("unavailable"))
+	_ = clone.backup.store(ctx, &recovered, errors.New("unavailable"))
+	t.Cleanup(func() { _ = client.Del(ctx, clone.backup.key).Err() })
+	if err := clone.backup.restore(ctx, clone.db); err == nil {
+		t.Fatal("foreign PG request ID conflict was not reported")
+	}
+	if left, err := client.HKeys(ctx, clone.backup.key).Result(); err != nil || len(left) != 1 || left[0] != recovered.Log.RequestID {
+		t.Fatalf("Redis retained %v after partial transfer, err=%v", left, err)
+	}
+	if err := clone.retrySettlements(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkBalance(clone, "7.5")
+}
+
+func TestPostgresOwnerMigrationPreservesUnclaimedLegacyRows(t *testing.T) {
+	db := testutil.NewIsolatedPostgres(t)
+	// This is the table layout of the release immediately before ledger ownership.
+	if err := db.Exec("CREATE TABLE pending_settlements(request_id varchar(64) PRIMARY KEY, snapshot bytea NOT NULL, last_error text)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO pending_settlements VALUES ('historical', ?, NULL)", []byte("{}")).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&model.SettlementLedger{}, &model.PendingSettlement{}); err != nil {
+		t.Fatal(err)
+	}
+	openTestBackup(t, db, nil)
+	if err := (&logRepo{db: db}).retrySettlements(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var job model.PendingSettlement
+	if err := db.First(&job, "request_id = ?", "historical").Error; err != nil || job.LedgerID != nil || job.LastError != nil {
+		t.Fatalf("migration assigned or processed a historical job: %+v, err=%v", job, err)
 	}
 }

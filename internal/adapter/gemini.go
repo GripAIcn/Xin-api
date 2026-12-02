@@ -21,6 +21,7 @@ type geminiAdapter struct {
 	toolArgs    map[int]string // 已下发的 args 快照，用于增量补差
 	toolCount   int            // 已下发的 tool_calls 数量
 	hasToolCall bool           // 本流是否出现过函数调用（决定 finish_reason）
+	finished    bool           // 已收到候选的 finishReason，等待用量尾块或 EOF
 }
 
 // NewGeminiAdapter 创建 Google Gemini 协议适配器
@@ -49,6 +50,9 @@ func (a *geminiAdapter) ExtractModel(body []byte) (string, error) {
 // BuildUpstreamRequest 将入站 OpenAI Chat 请求转换为 Gemini generateContent 请求
 func (a *geminiAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiKey string) (*UpstreamRequest, error) {
 	var req struct {
+		GenerationConfig struct {
+			ThinkingConfig json.RawMessage `json:"thinkingConfig"`
+		} `json:"generationConfig"`
 		Model       string          `json:"model"`
 		Stream      bool            `json:"stream"`
 		MaxTokens   *int            `json:"max_tokens"`
@@ -141,6 +145,9 @@ func (a *geminiAdapter) BuildUpstreamRequest(body []byte, upstreamModel, apiKey 
 
 	// generationConfig：仅在入参存在时写入对应字段
 	genConfig := map[string]any{}
+	if req.GenerationConfig.ThinkingConfig != nil {
+		genConfig["thinkingConfig"] = req.GenerationConfig.ThinkingConfig
+	}
 	if req.MaxTokens != nil {
 		genConfig["maxOutputTokens"] = *req.MaxTokens
 	}
@@ -216,6 +223,8 @@ func (a *geminiAdapter) ConvertResponse(body []byte, externalModel string) ([]by
 	return jsonx.Marshal(out)
 }
 
+func (a *geminiAdapter) AwaitingStreamUsage() bool { return a.finished }
+
 // ConvertStreamChunk 将 Gemini alt=sse 的单个事件块转换为 OpenAI SSE 事件块
 func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) ([]byte, error) {
 	payload := extractSSEData(chunk)
@@ -241,7 +250,6 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 		"id": a.chunkID, "object": "chat.completion.chunk", "created": time.Now().Unix(),
 		"model": externalModel, "choices": []any{},
 	}
-	finished := false
 	if len(resp.Candidates) > 0 {
 		candidate := resp.Candidates[0]
 		delta := map[string]any{"content": candidate.Text()}
@@ -250,8 +258,8 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 			a.hasToolCall = true
 		}
 		var finishReason any
-		finished = candidate.FinishReason != ""
-		if finished {
+		if candidate.FinishReason != "" {
+			a.finished = true
 			if a.hasToolCall {
 				finishReason = "tool_calls"
 			} else {
@@ -269,8 +277,9 @@ func (a *geminiAdapter) ConvertStreamChunk(chunk []byte, externalModel string) (
 		return nil, nil
 	}
 	result := openaiSSE(data)
-	// 含 finishReason 时追加结束标记
-	if finished {
+	// 用量有时在候选之后单独发送。等它到达，或由代理在 EOF 时结束。
+	if a.finished && hasUsage {
+		a.finished = false
 		result = append(result, "data: [DONE]\n\n"...)
 	}
 	return result, nil

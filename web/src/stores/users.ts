@@ -59,6 +59,80 @@ export function pendingRecharges(id: number): PendingRecharge[] {
   return readPending(localStorage, id).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
 }
 
+export function watchPendingRecharges(id: number, onChange: (items: PendingRecharge[]) => void) {
+  const prefix = JSON.stringify(rechargeScope(id)).slice(0, -1) + ','
+  const sync = (event: StorageEvent) => {
+    if (event.storageArea === localStorage && (event.key === null || event.key.startsWith(prefix))) {
+      onChange(pendingRecharges(id))
+    }
+  }
+  window.addEventListener('storage', sync)
+  onChange(pendingRecharges(id))
+  return () => window.removeEventListener('storage', sync)
+}
+
+interface RechargeOptions {
+  retryOperationID?: string
+  acknowledgedPending?: readonly string[]
+}
+
+// 同源标签页对同一对象仓库的读写事务互斥。已有待确认单仍保存在 localStorage。
+async function withRechargeTransaction<T>(scope: string, create: () => T): Promise<T> {
+  const store = 'orders'
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open('xin-recharge-locks', 1)
+    open.onupgradeneeded = () => open.result.createObjectStore(store)
+    open.onsuccess = () => resolve(open.result)
+    open.onerror = () => reject(open.error)
+    open.onblocked = () => {
+      open.onsuccess = () => open.result.close()
+      reject(new Error('充值互斥数据库被占用'))
+    }
+  })
+
+  try {
+    const tx = db.transaction(store, 'readwrite')
+    const acquire = tx.objectStore(store).get(scope)
+    return new Promise<T>((resolve, reject) => {
+      tx.onabort = () => reject(tx.error)
+      acquire.onsuccess = () => {
+        try {
+          const pending = create()
+          tx.oncomplete = () => resolve(pending)
+        } catch (error) {
+          reject(error)
+        }
+      }
+    })
+  } finally {
+    db.close()
+  }
+}
+
+async function createPendingRecharge(id: number, amount: number, acknowledged: readonly string[]) {
+  const create = () => {
+    if (pendingRecharges(id).some((item) => !acknowledged.includes(item.operationID))) {
+      return null
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16))
+    const operationID = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const storageKey = JSON.stringify([...rechargeScope(id), amount, Date.now(), operationID])
+    localStorage.setItem(storageKey, operationID)
+    return { operationID, storageKey }
+  }
+  // 只串行化浏览器内的检查和登记。网络请求各自按原单号完成。
+  const scope = JSON.stringify(rechargeScope(id))
+  let pending: ReturnType<typeof create>
+  try {
+    const locks = globalThis.navigator?.locks
+    pending = locks ? await locks.request(scope, create) : await withRechargeTransaction(scope, create)
+  } catch (cause) {
+    throw new Error('当前浏览器无法安全创建充值单，请启用网站存储或通过 HTTPS 打开后重试', { cause })
+  }
+  if (!pending) throw new Error('发现新的待确认充值，请先查询原单，或选择发起另一笔充值')
+  return pending
+}
+
 interface UsersState {
   users: User[]
   loading: boolean
@@ -67,7 +141,7 @@ interface UsersState {
   updateStatus: (id: number, data: UpdateUserStatusRequest) => Promise<void>
   resetPassword: (id: number, data: AdminResetPasswordRequest) => Promise<void>
   checkRecharge: (id: number, operationID: string) => Promise<boolean>
-  recharge: (id: number, amount: number, retryOperationID?: string) => Promise<void>
+  recharge: (id: number, amount: number, options?: RechargeOptions) => Promise<void>
 }
 
 export const useUsersStore = create<UsersState>()((set, get) => ({
@@ -114,7 +188,7 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
     return status.posted
   },
 
-  recharge: async (id, amount, retryOperationID) => {
+  recharge: async (id, amount, { retryOperationID, acknowledgedPending = [] } = {}) => {
     let operationID: string
     let storageKey: string
     if (retryOperationID !== undefined) {
@@ -123,10 +197,9 @@ export const useUsersStore = create<UsersState>()((set, get) => ({
       operationID = pending.operationID
       storageKey = pending.storageKey
     } else {
-      const bytes = crypto.getRandomValues(new Uint8Array(16))
-      operationID = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-      storageKey = JSON.stringify([...rechargeScope(id), amount, Date.now(), operationID])
-      localStorage.setItem(storageKey, operationID)
+      const created = await createPendingRecharge(id, amount, acknowledgedPending)
+      operationID = created.operationID
+      storageKey = created.storageKey
     }
     let updated: User
     try {

@@ -156,7 +156,9 @@ docker volume inspect xin-api_postgres_data
 
 ### 结算补记与旧队列升级
 
-同一 PostgreSQL 账库的所有网关实例共用 `settlement_ledgers` 中的 UUID。Redis 备用记录按这个 UUID 分区，恢复时也会核对 PostgreSQL 中的标识。灾备接管同一账库时保留这行数据。若将数据库克隆为独立环境，请在该副本启动网关前执行 `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1`，并为副本配置独立的 Redis 逻辑库以隔离其他缓存。
+每个 PostgreSQL 账库在 `settlement_ledgers` 保存一个 UUID。同库实例共用这个标识。前台入队、Redis 交接和 PostgreSQL 最终扣账都核对账库归属。灾备接管同一账库时保留 UUID，以便继续处理原待办。完整克隆为独立环境时，在副本停止全部网关的前提下执行 `UPDATE settlement_ledgers SET ledger_id = gen_random_uuid() WHERE slot = 1`，然后启动新版网关。源库的待办会保留在副本中供核对，不参与副本扣款。旧版网关没有这层归属检查。
+
+升级前的 PostgreSQL 待办及滚动升级期间由旧实例写入的待办，可能没有账库标识。新版本保留这些记录，在启动日志中提示数量。所有旧实例退出后，执行 `SELECT request_id FROM pending_settlements WHERE ledger_id IS NULL` 清点剩余记录。对原账库或承接它的灾备实例，结合网关日志、原始单据确认归属后，运行 `docker compose exec app ./xin-api claim-legacy-pg-settlement LEDGER_UUID REQUEST_ID` 逐笔认领。在独立克隆的副本中，属于源库的旧单应留给源库处理。若从尚无 `settlement_ledgers` 表的老版本备份创建独立环境，新版启动时会生成 UUID，历史待办同样需要核对归属。
 
 升级前的 Redis 哈希 `xin:billing:pending_settlements` 没有账库标识。升级时先停止使用该旧队列的旧版本实例。新版本会在启动日志中提示遗留记录，保留它们供逐笔认领。
 
