@@ -1,3 +1,4 @@
+import { resolveRange, type RangeKey } from '@/lib/billing-range'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
@@ -75,8 +76,6 @@ const toOptionalNumber = (value: string): number | undefined => {
   return Number.isFinite(num) ? num : undefined
 }
 
-type RangeKey = 'today' | '1d' | '7d' | 'week' | '30d' | 'month'
-
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
   { value: 'today', label: '当天' },
   { value: '1d', label: '1天' },
@@ -85,42 +84,6 @@ const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
   { value: '30d', label: '30天' },
   { value: 'month', label: '本月' },
 ]
-
-const pad2 = (n: number): string => String(n).padStart(2, '0')
-
-const fmtDateTime = (d: Date): string =>
-  `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-
-// 预设时间范围 → { start_time, end_time }（本地时区，格式 "YYYY-MM-DD HH:mm:ss"）
-const resolveRange = (key: RangeKey): { start_time: string; end_time: string } => {
-  const now = new Date()
-  const start = new Date(now)
-  switch (key) {
-    case 'today':
-      start.setHours(0, 0, 0, 0)
-      break
-    case '1d':
-      start.setTime(now.getTime() - 24 * 60 * 60 * 1000)
-      break
-    case '7d':
-      start.setTime(now.getTime() - 7 * 24 * 60 * 60 * 1000)
-      break
-    case 'week': {
-      const day = now.getDay() // 0 = 周日
-      start.setDate(now.getDate() - (day === 0 ? 6 : day - 1)) // 以周一为一周起点
-      start.setHours(0, 0, 0, 0)
-      break
-    }
-    case '30d':
-      start.setTime(now.getTime() - 30 * 24 * 60 * 60 * 1000)
-      break
-    case 'month':
-      start.setDate(1)
-      start.setHours(0, 0, 0, 0)
-      break
-  }
-  return { start_time: fmtDateTime(start), end_time: fmtDateTime(now) }
-}
 
 const dash = (value: string | number | null | undefined): ReactNode =>
   value === undefined || value === null || value === '' ? '-' : String(value)
@@ -314,7 +277,6 @@ export default function BillingView() {
   const loading = useBillingStore((s) => s.loading)
   const fetchList = useBillingStore((s) => s.fetchList)
   const setFilter = useBillingStore((s) => s.setFilter)
-  const resetFilters = useBillingStore((s) => s.resetFilters)
   const setPage = useBillingStore((s) => s.setPage)
   const setPageSize = useBillingStore((s) => s.setPageSize)
   const isAdmin = useAuthStore((s) => s.isAdmin)
@@ -333,10 +295,11 @@ export default function BillingView() {
   const columnCount = isAdmin ? 9 : 8
 
   useEffect(() => {
+    setFilter(resolveRange('today'))
     void fetchList().catch((e) => {
       toast.error((e as Error)?.message || '加载账单列表失败')
     })
-  }, [fetchList])
+  }, [fetchList, setFilter])
 
   const buildFilters = (): BillingLogQuery => {
     const range = resolveRange(rangeKey)
@@ -365,7 +328,7 @@ export default function BillingView() {
     setModel('')
     setRequestId('')
     setRangeKey('today')
-    resetFilters()
+    setFilter(resolveRange('today'))
     try {
       await fetchList()
     } catch (e) {

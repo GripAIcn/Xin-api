@@ -406,6 +406,9 @@ export default function AppLayout() {
   const isAdmin = useAuthStore((s) => s.isAdmin)
   const mustChangePassword = useAuthStore((s) => s.mustChangePassword)
   const logout = useAuthStore((s) => s.logout)
+  const isValidating = useAuthStore((s) => s.isValidating)
+  const validationFailed = useAuthStore((s) => s.validationFailed)
+  const validateToken = useAuthStore((s) => s.validateToken)
   const location = useLocation()
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -414,10 +417,23 @@ export default function AppLayout() {
 
   // 挂载时若存在 token 则验证其有效性
   useEffect(() => {
-    void useAuthStore.getState().validateToken()
-  }, [])
+    void validateToken()
+  }, [validateToken])
 
   const title = pageTitle(location.pathname)
+
+  if (isValidating || validationFailed) {
+    return (
+      <main className="flex min-h-screen flex-col items-center justify-center gap-4 p-6 text-center">
+        {isValidating ? <p role="status">正在验证登录状态…</p> : (
+          <>
+            <p role="alert">暂时无法验证登录状态。请检查连接后重试。</p>
+            <Button onClick={() => void validateToken()}>重新验证</Button>
+          </>
+        )}
+      </main>
+    )
+  }
 
   // 强制改密：拦截整个控制台，仅保留改密与退出登录
   if (mustChangePassword) {

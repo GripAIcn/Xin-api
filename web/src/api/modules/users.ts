@@ -29,5 +29,5 @@ export function resetUserPassword(id: number, data: AdminResetPasswordRequest) {
 
 // 管理员：为用户充值（仅增加余额）
 export function rechargeBalance(id: number, data: RechargeBalanceRequest) {
-  return apiClient.post(`/v1/users/${id}/recharge`, data).then(res => handleApiResponse<null>(res))
+  return apiClient.post(`/v1/users/${id}/recharge`, data).then(res => handleApiResponse<User>(res))
 }

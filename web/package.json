@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && tsx --tsconfig tsconfig.app.json scripts/prerender.ts",
+    "test": "tsx --tsconfig tsconfig.app.json --test tests/*.test.tsx",
     "type-check": "tsc -b",
     "lint": "oxlint . --fix && eslint . --fix",
     "format": "prettier --write src/",

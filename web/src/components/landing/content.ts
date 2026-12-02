@@ -47,15 +47,15 @@ export const coreCapabilities: CapabilityItem[] = [
     index: '02',
     icon: Network,
     title: '智能路由',
-    desc: '基于权重的负载均衡与可插拔路由架构，按渠道健康度、成功率、延迟 / TTFT / TPS、成本与 RPM / TPM 等多维指标加权选路。',
-    keywords: ['权重分发', '多维打分', '自动切换'],
+    desc: '匹配模型和协议，过滤熔断渠道，再从最高优先级的候选渠道中按权重轮询。',
+    keywords: ['权重分发', '优先级', '自动切换'],
   },
   {
     index: '03',
     icon: ShieldCheck,
     title: '高可用防护',
-    desc: '基于 Redis 的分布式熔断自动隔离故障渠道，RPM / TPM 多维限流保护上游，配合单渠道与批量多模型健康检测快速止损。',
-    keywords: ['熔断隔离', 'RPM / TPM', '健康检测'],
+    desc: '基于 Redis 的分布式熔断自动隔离故障渠道，可在控制台检测渠道可用性，查看请求速率（RPM）与 Token 速率（TPM）。',
+    keywords: ['熔断隔离', 'RPM / TPM 监控', '健康检测'],
   },
   {
     index: '04',
@@ -105,13 +105,13 @@ export const flowStages: FlowStage[] = [
   },
   {
     title: '路由选路',
-    desc: '按多维指标加权决策',
-    items: ['模型映射', '健康度与延迟评分', '成本与限流评分'],
+    desc: '从健康渠道中按优先级和权重选路',
+    items: ['模型映射', '协议匹配', '优先级与权重'],
   },
   {
     title: '渠道与供应商',
     desc: '转发到最优上游',
-    items: ['渠道权重选择', 'DeepSeek / Kimi / GLM / Qwen', '熔断与限流保护'],
+    items: ['渠道权重选择', 'DeepSeek / Kimi / GLM / Qwen', '故障渠道熔断'],
   },
   {
     title: '计量与观测',
@@ -145,7 +145,7 @@ export interface FaqItem {
 export const faqItems: FaqItem[] = [
   {
     q: 'Xin API 是什么？',
-    a: 'Xin API 是一个高性能的大语言模型（LLM）API 网关，统一管理多家大模型渠道，提供标准化接入、负载均衡、熔断限流与统一渠道管理能力。',
+    a: 'Xin API 是一个高性能的大语言模型（LLM）API 网关，统一管理多家大模型渠道，提供标准化接入、负载均衡、分布式熔断与统一渠道管理能力。',
   },
   {
     q: '支持哪些模型与协议？',
@@ -153,11 +153,11 @@ export const faqItems: FaqItem[] = [
   },
   {
     q: '如何保障渠道的高可用？',
-    a: 'Xin API 通过基于权重的负载均衡在多个渠道间分发请求，并使用基于 Redis 的分布式熔断器自动隔离故障渠道，配合 RPM / TPM 多维限流与一键渠道健康检测，降低故障影响。',
+    a: 'Xin API 通过基于权重的负载均衡在多个渠道间分发请求，并使用基于 Redis 的分布式熔断器自动隔离故障渠道，配合渠道健康检测与故障重试，降低故障影响。',
   },
   {
     q: '是否支持用量统计与计费？',
-    a: '支持。Xin API 提供请求审计日志、输入 / 输出 Token 分别计量与价格快照，按用量原子扣费，账单清晰可对账；多维感知智能路由基于这些运行数据持续优化选路决策。',
+    a: '支持。Xin API 提供请求审计日志、输入 / 输出 Token 分别计量与价格快照，按用量原子扣费，账单清晰可对账。',
   },
 ]
 

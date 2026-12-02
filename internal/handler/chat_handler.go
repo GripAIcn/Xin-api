@@ -147,7 +147,7 @@ func localErrorStatus(errType string) int {
 		return 403
 	case "model_not_found":
 		return 404
-	case "no_channel", "no_adapter":
+	case "no_channel", "no_adapter", "price_unavailable":
 		return 503
 	case "forward_failed":
 		return 502
@@ -469,6 +469,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 		adpt          adapter.ProviderAdapter
 		upstreamModel string
 		upReq         *adapter.UpstreamRequest
+		price         *model.PriceSnapshot
 		res           *service.ForwardResult
 		proxyErr      error
 		maxAttempts   int
@@ -523,18 +524,36 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 			return
 		}
 
+		// 先确定本次尝试的价格，跨渠道重试时使用新渠道的快照。
+		price, err = h.logRepo.ResolvePrice(ctx, selected.ID, modelName)
+		if err != nil {
+			h.writeErrorLog(ctx, requestID, modelName, codec.Name(), userID, apiKeyID, clientIP, isStream, startedAt,
+				model.LogTypeError, model.ErrorStageLocal, "price_unavailable", err.Error(), nil, i64Ptr(selected.ID), strPtr(selected.Provider), rawBody)
+			h.abortLocalError(c, codec, response.ServiceUnavailable)
+			return
+		}
+		if price == nil {
+			logger.Warn(ctx, "no price plan bound (channel=%d model=%s)", selected.ID, modelName)
+		}
+
 		// 8. 转发并按需把响应转换回 OpenAI 格式，再由 codec 编码为入站协议格式（model 回写为对外名）
 		logger.Info(ctx, "routing to channel %s (id=%d) via %s adapter",
 			selected.Name, selected.ID, adpt.Name())
 		res, proxyErr = h.proxy.Forward(c, selected, upReq, adpt, modelName, codec, h.logResponseBody)
-		h.breaker.Record(ctx, selected.ID, proxyErr)
+		if ctx.Err() == nil && (res == nil || res.CancelledBy != model.CancelledByClient) {
+			channelErr := proxyErr
+			if channelErr == nil && res != nil {
+				channelErr = res.StreamReadErr
+			}
+			h.breaker.Record(ctx, selected.ID, channelErr)
+		}
 
 		if proxyErr == nil {
 			break
 		}
 
 		// 流式响应已开始输出或客户端已中断，无法换渠道重试
-		if (res != nil && (res.IsStream || res.IsCancelled)) || c.Writer.Written() {
+		if ctx.Err() != nil || (res != nil && (res.IsStream || res.IsCancelled)) || c.Writer.Written() {
 			break
 		}
 		if !shouldRetry(res, proxyErr) || attempt >= maxAttempts {
@@ -586,7 +605,7 @@ func (h *ChatHandler) handle(c *gin.Context, protocol string, opts inbound.Norma
 	}
 
 	// 10. 成功：组装请求日志与计费流水并落库
-	h.settleSuccess(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, startedAt, rawBody, selected, route, retryChannels, user, res)
+	h.settleSuccess(ctx, requestID, modelName, upstreamModel, codec.Name(), userID, apiKeyID, clientIP, startedAt, rawBody, selected, route, retryChannels, user, price, res)
 }
 
 // writeForwardErrorLog 转发失败后落一条错误日志（区分上游错误 / 本地失败）
@@ -688,8 +707,12 @@ func (h *ChatHandler) settleSuccess(
 	route *routing.RouteResult,
 	retryChannels []int64,
 	user *model.User,
+	price *model.PriceSnapshot,
 	res *service.ForwardResult,
 ) {
+	// 上游已产生用量；即使客户端离开，仍用独立的有限时长完成结算。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	completedAt := time.Now()
 
 	// tokens 快照
@@ -704,14 +727,6 @@ func (h *ChatHandler) settleSuccess(
 	if !res.HasUsage {
 		usageSource = model.UsageSourceEstimated
 		input = int64(len(body) / 4)
-	}
-
-	// 解析计价单价（未命中返回 nil）
-	price, priceErr := h.logRepo.ResolvePrice(ctx, selected.ID, modelName)
-	if priceErr != nil {
-		logger.Error(ctx, "resolve price failed (channel=%d model=%s): %v", selected.ID, modelName, priceErr)
-	} else if price == nil {
-		logger.Warn(ctx, "no price plan bound (channel=%d model=%s)", selected.ID, modelName)
 	}
 
 	currency := user.Currency

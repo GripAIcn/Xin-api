@@ -61,28 +61,27 @@ SELECT
 	COALESCE(SUM(
 		GREATEST(COALESCE(l.output_tokens, 0) - 1, 0)
 	) FILTER (WHERE l.status = 'success' AND l.ttft_ms IS NOT NULL AND COALESCE(l.output_tokens, 0) > 1), 0),
-	COALESCE(SUM(l.total_cost), 0),
-	COALESCE(MAX(l.currency), 'USD'),
+	COALESCE(SUM(l.cost_cny), 0),
+	'CNY',
 	NOW()
 FROM (
 	SELECT
-		channel_id,
-		model,
-		to_timestamp(floor(extract(epoch FROM created_at) / 60) * 60) AS window_start,
-		status,
-		error_type,
-		input_tokens,
-		output_tokens,
-		latency_ms,
-		ttft_ms,
-		generation_ms,
-		total_cost,
-		currency
-	FROM request_logs
-	WHERE channel_id IS NOT NULL
-	  AND log_type IN ('consumption', 'error')
-	  AND created_at >= ?
-	  AND created_at < ?
+		l.channel_id,
+		l.model,
+		to_timestamp(floor(extract(epoch FROM l.created_at) / 60) * 60) AS window_start,
+		l.status,
+		l.error_type,
+		l.input_tokens,
+		l.output_tokens,
+		l.latency_ms,
+		l.ttft_ms,
+		l.generation_ms,
+		` + requestCostCNY + ` AS cost_cny
+	` + requestCostFrom + `
+	WHERE l.channel_id IS NOT NULL
+	  AND l.log_type IN ('consumption', 'error')
+	  AND l.created_at >= ?
+	  AND l.created_at < ?
 ) l
 GROUP BY l.channel_id, l.model, l.window_start
 ON CONFLICT (channel_id, model, window_start) DO UPDATE SET
@@ -169,8 +168,16 @@ func (r *channelMetricRepo) Summarize(ctx context.Context, q form.ChannelMetricQ
 		COALESCE(SUM(cm.total_input_tokens), 0)::bigint AS total_input_tokens,
 		COALESCE(SUM(cm.total_output_tokens), 0)::bigint AS total_output_tokens,
 		COALESCE(SUM(cm.total_tokens), 0)::bigint AS total_tokens,
-		COALESCE(SUM(cm.total_cost), 0) AS total_cost,
-		COALESCE(MAX(cm.currency), 'USD') AS currency,
+		-- 升级后回填尚未完成的旧窗口可能混有多种币种，按原始请求重新取结算金额。
+		COALESCE(SUM(CASE WHEN cm.currency = 'CNY' THEN cm.total_cost ELSE (
+			SELECT SUM(` + requestCostCNY + `)
+			` + requestCostFrom + `
+			WHERE l.channel_id = cm.channel_id AND l.model = cm.model
+			  AND l.log_type IN ('consumption', 'error')
+			  AND l.created_at >= cm.window_start
+			  AND l.created_at < cm.window_start + cm.window_size * interval '1 second'
+		) END), 0) AS total_cost,
+		'CNY' AS currency,
 		MAX(cm.window_start) AS last_window_start,
 		` + channelSelect + `
 	FROM channel_metrics cm

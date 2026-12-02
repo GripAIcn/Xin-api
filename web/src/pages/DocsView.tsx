@@ -154,9 +154,9 @@ const ERROR_ITEMS = [
   },
   {
     code: '429',
-    title: 'RPM / TPM 超限',
+    title: '上游返回限流错误',
     detail:
-      '已达到密钥或模型的请求数 / Token 速率限制，降低并发、缩短上下文或稍后重试。',
+      '上游供应商可能限制请求速率或 Token 速率。请根据上游返回的错误信息调整并发或稍后重试。',
   },
   {
     code: '4xx',
@@ -314,7 +314,7 @@ export default function DocsView() {
 
                 <DocSection id="errors" title="常见错误">
                   <p>
-                    接入初期最常见的问题集中在密钥、Base URL、限流与模型名四处：
+                    接入初期最常见的问题集中在密钥、Base URL、上游限流与模型名：
                   </p>
                   <dl className="divide-y divide-border overflow-hidden rounded-2xl border bg-card">
                     {ERROR_ITEMS.map((item) => (

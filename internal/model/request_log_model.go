@@ -42,6 +42,7 @@ const (
 type RequestLog struct {
 	ID                  int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	RequestID           string     `gorm:"column:request_id;type:varchar(64);not null;uniqueIndex:uq_request_logs_request;comment:Xin API 侧请求 ID" json:"request_id"`
+	RechargeOperationID *string    `gorm:"column:recharge_operation_id;type:varchar(32);uniqueIndex:uq_request_logs_recharge_operation,where:recharge_operation_id IS NOT NULL" json:"-"`
 	UpstreamReqID       *string    `gorm:"column:upstream_req_id;type:varchar(128);comment:上游返回 ID" json:"upstream_req_id,omitempty"`
 	UserID              *int64     `gorm:"column:user_id;index:idx_request_logs_user_created,priority:1;comment:所属用户（不建外键）" json:"user_id,omitempty"`
 	APIKeyID            *int64     `gorm:"column:api_key_id;index:idx_request_logs_api_key_created,priority:1;comment:所属 Key（不建外键）" json:"api_key_id,omitempty"`

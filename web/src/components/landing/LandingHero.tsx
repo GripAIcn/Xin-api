@@ -34,7 +34,7 @@ export default function LandingHero() {
 
           <p className="mt-6 text-base leading-7 text-muted-foreground md:text-lg">
             统一 <code className="font-mono text-[0.95em]">/v1/chat/completions</code>{' '}
-            端点，内置负载均衡、熔断限流与全链路追踪，无需改动现有调用代码。
+            端点，内置负载均衡、分布式熔断与全链路追踪，无需改动现有调用代码。
           </p>
 
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">

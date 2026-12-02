@@ -52,7 +52,7 @@ if (!RAW_SITE_URL) {
 
 // 与 index.html 中 meta[name=description] / og:description 保持一致
 const SITE_DESCRIPTION =
-  'Xin API 是高性能大模型 API 网关：统一接入 DeepSeek、Kimi、GLM、Qwen，提供权重负载均衡、分布式熔断、RPM/TPM 限流与 API Key 管理，并内置请求审计、Token 用量计费与智能路由。'
+  'Xin API 是高性能大模型 API 网关：统一接入 DeepSeek、Kimi、GLM、Qwen，提供权重负载均衡、分布式熔断、渠道监控与 API Key 管理，并内置请求审计、Token 用量计费与智能路由。'
 
 const SITE_NAME = 'Xin API'
 
@@ -72,7 +72,7 @@ const DOCS_DESCRIPTION =
 
 const FEATURES_TITLE = '功能介绍 - Xin API'
 const FEATURES_DESCRIPTION =
-  'Xin API 功能一览：统一接入 DeepSeek、Kimi、GLM、Qwen 等主流模型与三种入站协议，基于权重与多维指标的智能路由、Redis 分布式熔断、RPM/TPM 限流，以及 Token 计量、请求审计与运营看板。'
+  'Xin API 功能一览：统一接入 DeepSeek、Kimi、GLM、Qwen 等主流模型与三种入站协议，按优先级与权重选路、Redis 分布式熔断、RPM/TPM 监控，以及 Token 计量、请求审计与运营看板。'
 
 const FAQ_TITLE = '常见问题 - Xin API'
 const FAQ_DESCRIPTION =

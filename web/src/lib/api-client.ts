@@ -1,4 +1,4 @@
-import axios, { AxiosError, type AxiosResponse } from 'axios'
+import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import type { AdminResponse } from '@/types/api'
 
 // import.meta.env 是 Vite 注入的；SSR 预渲染脚本（tsx 直接执行）中为 undefined，
@@ -17,42 +17,37 @@ apiClient.interceptors.request.use((config) => {
   return config
 })
 
-function clearStoredAuth(): void {
+// 账号编辑也用 40101 表示旧密码错误。先验证会话，再决定是否要求重新登录。
+async function handleUnauthorized(config: InternalAxiosRequestConfig | undefined) {
+  const token = localStorage.getItem('token')
+  if (!token || config?.headers.Authorization !== `Bearer ${token}`) return
+  if (config.url === '/v1/auth/login') return
+  if (config.method === 'put' && ['/v1/users/password', '/v1/users/profile'].includes(config.url ?? '')) {
+    // GET profile 自身收到明确的认证失败时会进入下面的清理分支。
+    await apiClient.get('/v1/users/profile').catch(() => {})
+    return
+  }
+
   localStorage.removeItem('token')
   localStorage.removeItem('username')
+  localStorage.removeItem('role')
+  if (window.location.pathname !== '/login') window.location.assign('/login')
 }
 
 apiClient.interceptors.response.use(
-  (response: AxiosResponse<AdminResponse<unknown>>) => {
+  async (response: AxiosResponse<AdminResponse<unknown>>) => {
     const data = response.data
-    // 后端业务状态码：20000 表示成功
     if (data.code !== undefined && data.code !== 20000) {
-      return Promise.reject(new Error(data.message || 'Request failed'))
+      if (data.code === 40101) await handleUnauthorized(response.config)
+      throw new Error(data.message || 'Request failed')
     }
     return response
   },
-  (error: AxiosError<AdminResponse<unknown>>) => {
-    // 401 错误：token 无效或过期，清除登录态
-    if (error.response?.status === 401) {
-      clearStoredAuth()
-      if (window.location.pathname !== '/login') {
-        window.location.assign('/login')
-      }
+  async (error: AxiosError<AdminResponse<unknown>>) => {
+    if (error.response?.status === 401 || error.response?.data?.code === 40101) {
+      await handleUnauthorized(error.config)
     }
-
-    // 网络错误（后端掉线）：非登录页时清除登录态
-    if (
-      !error.response &&
-      (error.code === 'ERR_NETWORK' || error.code === 'ECONNABORTED')
-    ) {
-      if (window.location.pathname !== '/login') {
-        clearStoredAuth()
-      }
-    }
-
-    const message =
-      error.response?.data?.message || error.message || 'Network error'
-    return Promise.reject(new Error(message))
+    throw new Error(error.response?.data?.message || error.message || 'Network error')
   },
 )
 

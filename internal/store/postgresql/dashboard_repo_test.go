@@ -28,7 +28,7 @@ func dashboardSQLMatcher(expectedSQL, actualSQL string) error {
 			"LEFT JOIN exchange_rates er ON er.from_currency = l.currency AND er.to_currency = 'CNY'",
 			"WHEN b.status = 'failed' THEN 0",
 			"NULLIF(b.settle_cost, 0)",
-			"l.total_cost * COALESCE(er.rate, 1)",
+			"l.total_cost * er.rate",
 			"COALESCE(AVG(l.ttft_ms), 0)::float8 AS avg_ttft_ms",
 		)
 	case "trend":

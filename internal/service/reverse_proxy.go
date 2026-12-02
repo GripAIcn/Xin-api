@@ -51,6 +51,7 @@ type ForwardResult struct {
 	IsStream            bool
 	IsCancelled         bool
 	CancelledBy         string // "client" 或 "upstream"
+	StreamReadErr       error  // 上游断流按渠道故障统计，已收到的用量仍参与结算
 	ResponseBody        []byte // 转换后写回客户端的响应原文（仅在开启采集时填充）
 }
 
@@ -258,12 +259,12 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 
 	var firstChunkWritten bool
 	var writeAborted bool
-	var readFailed bool
+	var streamErr error
 	var idleTimeoutHit bool
 	var captured bytes.Buffer
 	lastWriteAt := start
 
-	c.Stream(func(w io.Writer) bool {
+	disconnected := c.Stream(func(w io.Writer) bool {
 		var ev readEvent
 		select {
 		case r, ok := <-events:
@@ -272,6 +273,8 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 			}
 			resetTimer(idleTimer, p.idleTimeout)
 			ev = r
+		case <-c.Request.Context().Done():
+			return false
 		case <-tickCh:
 			if time.Since(lastWriteAt) < p.keepaliveInt {
 				return true // 仍有数据在流动，无需补保活
@@ -288,45 +291,34 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 		}
 
 		if len(ev.event) > 0 {
-			converted, convErr := adpt.ConvertStreamChunk(ev.event, externalModel)
-			if convErr != nil {
+			converted, err := adpt.ConvertStreamChunk(ev.event, externalModel)
+			if err != nil {
+				streamErr = err
 				return false
 			}
-			// 仅语义块（携带 data 负载）参与写出/TTFT/采集：上游注释型保活既不下发也不污染指标
-			if len(converted) > 0 && len(sseDataPayload(converted)) > 0 {
-				// 解析转换后的 OpenAI chunk 元信息（最后一次非空值生效），必须编码前完成
-				result.mergeMeta(parseOpenAIMeta(sseDataPayload(converted)), true)
-				// 写回客户端前按入站协议再编码
-				mout := converted
-				if encoder != nil {
-					if encoded, encErr := encoder.EncodeStreamChunk(converted); encErr == nil {
-						mout = encoded
-					}
+			encoded, err := encodeStreamEvents(converted, encoder, result)
+			if err != nil {
+				streamErr = err
+				return false
+			}
+			if len(encoded) > 0 {
+				if !firstChunkWritten {
+					firstChunkWritten = true
+					result.TTFTMs = time.Since(start).Milliseconds()
 				}
-				if len(mout) > 0 {
-					if !firstChunkWritten {
-						firstChunkWritten = true
-						result.TTFTMs = time.Since(start).Milliseconds()
-					}
-					// 按上限累积写回客户端的响应原文（用于 request_payloads，保活字节不落库）
-					if captureResponseBody && captured.Len() < maxCapturedResponseBytes {
-						remaining := maxCapturedResponseBytes - captured.Len()
-						if len(mout) <= remaining {
-							captured.Write(mout)
-						} else {
-							captured.Write(mout[:remaining])
-						}
-					}
-					if _, writeErr := w.Write(mout); writeErr != nil {
-						writeAborted = true
-						return false
-					}
-					lastWriteAt = time.Now()
+				if captureResponseBody && captured.Len() < maxCapturedResponseBytes {
+					remaining := maxCapturedResponseBytes - captured.Len()
+					captured.Write(encoded[:min(len(encoded), remaining)])
 				}
+				if _, err := w.Write(encoded); err != nil {
+					writeAborted = true
+					return false
+				}
+				lastWriteAt = time.Now()
 			}
 		}
 		if ev.err != nil && ev.err != io.EOF {
-			readFailed = true
+			result.StreamReadErr = ev.err
 		}
 		return ev.err == nil
 	})
@@ -337,20 +329,56 @@ func (p *StreamProxy) forwardStream(c *gin.Context, resp *http.Response, adpt ad
 	}
 
 	switch {
-	case c.Request.Context().Err() != nil, writeAborted:
+	case c.Request.Context().Err() != nil, disconnected, writeAborted:
 		result.IsCancelled = true
-		result.CancelledBy = "client"
-	case readFailed, idleTimeoutHit:
+		result.CancelledBy = model.CancelledByClient
+		// 保留已收到的用量供结算；客户端取消不属于渠道故障。
+		return result, nil
+	case streamErr != nil, idleTimeoutHit, result.StreamReadErr != nil:
 		result.IsCancelled = true
-		result.CancelledBy = "upstream"
+		result.CancelledBy = model.CancelledByUpstream
+		if idleTimeoutHit {
+			return result, &ErrUpstreamTimeout{Stage: "stream_idle", Err: context.DeadlineExceeded}
+		}
+		// 上游响应体读取中断时仍保留已读到的部分用量供结算。
+		return result, streamErr
 	}
-
-	// 上游静默超时：返回超时错误供上层做超时归因（响应已写出时上层不会再回写错误体）
-	if idleTimeoutHit {
-		return result, &ErrUpstreamTimeout{Stage: "stream_idle", Err: context.DeadlineExceeded}
-	}
-
 	return result, nil
+}
+
+// encodeStreamEvents 适配器的一次转换可产出多个独立事件（如 finish + usage 或 [DONE]）。
+// 每个事件独立采集计量信息并交给有状态的入站编码器，最后一起写给客户端。
+func encodeStreamEvents(batch []byte, encoder ResponseEncoder, result *ForwardResult) ([]byte, error) {
+	var output []byte
+	for len(batch) > 0 {
+		end := 0
+		for line := range bytes.Lines(batch) {
+			end += len(line)
+			if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+				break
+			}
+		}
+		event := batch[:end:end]
+		batch = batch[end:]
+		payload := sseDataPayload(event)
+		if len(payload) == 0 {
+			continue
+		}
+		result.mergeMeta(parseOpenAIMeta(payload), true)
+		if encoder != nil {
+			encoded, err := encoder.EncodeStreamChunk(event)
+			if err != nil {
+				return nil, err
+			}
+			event = encoded
+		}
+		if len(output) == 0 {
+			output = event
+		} else {
+			output = append(output, event...)
+		}
+	}
+	return output, nil
 }
 
 // resetTimer 安全重置计时器：先排空可能已触发的信号，避免 Reset 后立即误触发

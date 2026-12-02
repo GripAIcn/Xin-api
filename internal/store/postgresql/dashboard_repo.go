@@ -62,22 +62,18 @@ func dashboardWhere(alias string, start, end time.Time, scopeUserID *int64) (str
 	return strings.Join(conds, " AND "), args
 }
 
-// dashboardMoneyFrom 生成仪表盘费用聚合的 FROM 片段：
-// 关联计费流水以读取结算快照（与账户余额 CNY 对齐），并关联汇率表为历史缺失结算快照的记录兜底。
-func dashboardMoneyFrom() string {
-	return `FROM request_logs l
+// 费用报表共用结算快照。历史 USD 记录缺少快照时，使用已配置的汇率。
+const requestCostFrom = `FROM request_logs l
 	LEFT JOIN billing_records b ON b.request_id = l.request_id
 	LEFT JOIN exchange_rates er ON er.from_currency = l.currency AND er.to_currency = 'CNY'`
-}
 
-// dashboardSettleCost 结算金额表达式（CNY）：
-// 结算失败的流水未扣减余额，计 0；有结算快照时取快照；历史记录缺失快照时按原币种兜底（USD 按当前汇率折算）。
-const dashboardSettleCost = `CASE
+const requestCostCNY = `CASE
 		WHEN b.status = 'failed' THEN 0
+		WHEN b.exchange_rate IS NOT NULL THEN b.settle_cost
 		ELSE COALESCE(
 			NULLIF(b.settle_cost, 0),
 			CASE WHEN l.currency = 'CNY' THEN l.total_cost
-				ELSE l.total_cost * COALESCE(er.rate, 1) END
+				ELSE l.total_cost * er.rate END
 		)
 	END`
 
@@ -109,10 +105,10 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		COALESCE(SUM(l.input_tokens), 0)::bigint AS input_tokens,
 		COALESCE(SUM(l.output_tokens), 0)::bigint AS output_tokens,
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
-		COALESCE(SUM(` + dashboardSettleCost + `), 0) AS total_cost,
+		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost,
 		COALESCE(AVG(l.latency_ms), 0)::float8 AS avg_latency_ms,
 		COALESCE(AVG(l.ttft_ms), 0)::float8 AS avg_ttft_ms
-	` + dashboardMoneyFrom() + ` WHERE ` + where
+	` + requestCostFrom + ` WHERE ` + where
 	if err := r.db.WithContext(ctx).Raw(overviewSQL, args...).Scan(&stats.Overview).Error; err != nil {
 		return nil, err
 	}
@@ -128,8 +124,8 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		COALESCE(SUM(l.input_tokens), 0)::bigint AS input_tokens,
 		COALESCE(SUM(l.output_tokens), 0)::bigint AS output_tokens,
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
-		COALESCE(SUM(` + dashboardSettleCost + `), 0) AS total_cost
-	` + dashboardMoneyFrom() + ` WHERE ` + where + ` GROUP BY ` + bucketExpr + ` ORDER BY bucket_start ASC`
+		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost
+	` + requestCostFrom + ` WHERE ` + where + ` GROUP BY ` + bucketExpr + ` ORDER BY bucket_start ASC`
 	if err := r.db.WithContext(ctx).Raw(trendSQL, args...).Scan(&stats.Trend).Error; err != nil {
 		return nil, err
 	}
@@ -141,8 +137,8 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 	modelSQL := `SELECT l.model AS model,
 		COUNT(*)::bigint AS request_count,
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
-		COALESCE(SUM(` + dashboardSettleCost + `), 0) AS total_cost
-	` + dashboardMoneyFrom() + ` WHERE ` + where + ` GROUP BY l.model ORDER BY request_count DESC LIMIT 5`
+		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost
+	` + requestCostFrom + ` WHERE ` + where + ` GROUP BY l.model ORDER BY request_count DESC LIMIT 5`
 	if err := r.db.WithContext(ctx).Raw(modelSQL, args...).Scan(&stats.TopModels).Error; err != nil {
 		return nil, err
 	}

@@ -14,7 +14,7 @@ export default function FeaturesView() {
         <PageHero
           eyebrow="功能介绍"
           title="一个网关，管住多供应商大模型接入"
-          description="统一协议接入、多维指标智能选路、分布式熔断与全链路可观测，四件事收在同一个控制面里，接入新供应商不再需要改客户端代码。"
+          description="统一协议接入、按优先级与权重选路、分布式熔断与全链路可观测，四件事收在同一个控制面里，接入新供应商不再需要改客户端代码。"
         />
         <FeatureGrid />
         <RequestFlow />

@@ -54,7 +54,8 @@ type AdminResetPasswordReq struct {
 // RechargeBalanceReq 管理员为用户充值请求（仅增加余额）
 // 金额使用 decimal 解析，具体 >0 校验在 handler 中完成。
 type RechargeBalanceReq struct {
-	Amount model.Money `json:"amount" validate:"required"`
+	Amount      model.Money `json:"amount" validate:"required"`
+	OperationID string      `json:"operation_id" validate:"omitempty,len=32,hexadecimal"`
 }
 
 // UserResponse 用户安全字段（不含密码）

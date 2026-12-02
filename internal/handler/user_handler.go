@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bytedance/gopkg/util/logger"
@@ -10,6 +12,7 @@ import (
 	"github.com/go-playground/validator/v10"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 
 	"Xin-api/config"
 	"Xin-api/internal/form"
@@ -324,8 +327,8 @@ func (h *UserHandler) RechargeBalance(c *gin.Context) {
 	startedAt := time.Now()
 	clientIP := c.ClientIP()
 
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
 		response.AdminFail(c, response.InvalidParams)
 		return
 	}
@@ -340,42 +343,32 @@ func (h *UserHandler) RechargeBalance(c *gin.Context) {
 		return
 	}
 	// Money 为结构体，validator 的 gt=0 不适用，改为 decimal 判定
+	req.Amount = model.NewMoney(req.Amount.Round(8))
 	if !req.Amount.IsPositive() {
 		response.AdminFail(c, response.InvalidParams)
 		return
 	}
 
-	// 确认用户存在
-	user, err := h.userRepo.GetByID(c.Request.Context(), uint(id))
-	if err != nil {
-		logger.Error(c.Request.Context(), "query user failed: %v", err)
-		response.AdminFail(c, response.InternalError)
-		return
+	recharge := postgresql.Recharge{Amount: req.Amount, RequestID: requestID, StartedAt: startedAt}
+	if req.OperationID != "" {
+		operationID := strings.ToLower(req.OperationID)
+		recharge.OperationID = &operationID
 	}
-	if user == nil {
+	if clientIP != "" {
+		recharge.ClientIP = &clientIP
+	}
+	updated, err := h.userRepo.RechargeBalance(c.Request.Context(), id, recharge)
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
 		response.AdminFail(c, response.NotFound)
-		return
-	}
-
-	if err := h.userRepo.RechargeBalance(c.Request.Context(), uint(id), req.Amount); err != nil {
+	case errors.Is(err, postgresql.ErrRechargeConflict):
+		response.AdminFailMsg(c, response.Conflict, "同一笔充值的用户或金额已变更")
+	case err != nil:
 		logger.Error(c.Request.Context(), "recharge balance failed: %v", err)
 		response.AdminFail(c, response.InternalError)
-		return
+	default:
+		response.AdminSuccess(c, toUserResponse(*updated))
 	}
-
-	// 重新查询返回充值后的最新余额
-	updated, err := h.userRepo.GetByID(c.Request.Context(), uint(id))
-	if err != nil {
-		logger.Error(c.Request.Context(), "query user after recharge failed: %v", err)
-		response.AdminFail(c, response.InternalError)
-		return
-	}
-
-	// 充值成功日志：金额写入 total_cost 便于审计，币种统一为人民币
-	h.writeRechargeLog(c.Request.Context(), requestID, int64(id), req.Amount, model.CurrencyCNY, clientIP, startedAt)
-
-	logger.Info(c.Request.Context(), "recharge balance success: user=%d amount=%s", uint(id), req.Amount.String())
-	response.AdminSuccess(c, toUserResponse(*updated))
 }
 
 // writeLoginLog 写入一条登录审计日志（log_type=login）。
@@ -449,40 +442,6 @@ func (h *UserHandler) writeLoginAudit(ctx context.Context, userID *int64, userna
 
 	if err := h.logRepo.CreateAudit(ctx, audit); err != nil {
 		logger.Error(ctx, "write login audit failed: %v", err)
-	}
-}
-
-// writeRechargeLog 写入一条充值审计日志（log_type=recharge）。
-// 约定：本次充值金额写入 total_cost，便于日志列表「费用」列展示；日志写库失败不阻断主流程。
-func (h *UserHandler) writeRechargeLog(ctx context.Context, requestID string, userID int64, amount model.Money, currency string, clientIP string, startedAt time.Time) {
-	// 防御：未注入日志仓储时跳过
-	if h.logRepo == nil {
-		return
-	}
-	if currency == "" {
-		currency = model.CurrencyCNY
-	}
-
-	now := time.Now()
-	uid := userID
-	log := &model.RequestLog{
-		RequestID:   requestID,
-		UserID:      &uid, // 被充值用户（非操作管理员）
-		Model:       "",   // 非模型事件，显式写空串满足 NOT NULL 约束
-		LogType:     model.LogTypeRecharge,
-		Status:      model.LogStatusSuccess,
-		UsageSource: model.UsageSourceUpstream, // 显式赋值，避免零值 "" 触发 NOT NULL 约束
-		Currency:    currency,
-		TotalCost:   amount, // 审计用途：记录本次充值金额
-		StartedAt:   &startedAt,
-		CompletedAt: &now,
-	}
-	if clientIP != "" {
-		log.ClientIP = &clientIP
-	}
-
-	if err := h.logRepo.Create(ctx, log); err != nil {
-		logger.Error(ctx, "write recharge log failed: %v", err)
 	}
 }
 

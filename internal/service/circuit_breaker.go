@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -52,11 +54,17 @@ func (cb *CircuitBreaker) IsHealthy(ctx context.Context, channelID int64) (bool,
 
 // Record 记录请求结果
 // 成功：重置失败计数，更新最后成功时间
-// 失败：递增失败计数，达阈值则将渠道 status 更新为 circuit_open（自动熔断）
+// 渠道故障递增失败计数；客户端参数错误与请求取消保持原计数。
 func (cb *CircuitBreaker) Record(ctx context.Context, channelID int64, err error) {
+	if ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		cb.rdb.Del(ctx, fmt.Sprintf(cbFailCountKey, channelID))
 		cb.rdb.Set(ctx, fmt.Sprintf(cbLastSuccessKey, channelID), time.Now().Unix(), 0)
+		return
+	}
+	if !isChannelFailure(err) {
 		return
 	}
 
@@ -74,6 +82,21 @@ func (cb *CircuitBreaker) Record(ctx context.Context, channelID int64, err error
 			cb.rdb.Del(ctx, failKey)
 		}
 	}
+}
+
+func isChannelFailure(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) {
+		// 鉴权使用渠道凭证；超时、供应商限流、鉴权与服务端故障反映渠道状态。
+		return upstream.StatusCode == http.StatusUnauthorized ||
+			upstream.StatusCode == http.StatusRequestTimeout ||
+			upstream.StatusCode == http.StatusTooManyRequests ||
+			upstream.StatusCode >= 500
+	}
+	return err != nil
 }
 
 // RecoveryLoop 后台协程：定期扫描熔断渠道并尝试恢复

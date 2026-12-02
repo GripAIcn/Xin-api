@@ -172,14 +172,16 @@ export default function UsersView() {
   }
 
   const onSubmitRecharge = async (values: RechargeValues) => {
-    if (!rechargeTarget) return
+    if (!rechargeTarget || rechargeSubmitting) return
     setRechargeSubmitting(true)
     try {
-      await recharge(rechargeTarget.id, { amount: values.amount })
+      await recharge(rechargeTarget.id, values.amount)
       toast.success('充值成功')
       setRechargeTarget(null)
     } catch (e) {
-      toast.error((e as Error)?.message || '充值失败')
+      toast.error((e as Error)?.message || '充值失败', {
+        description: '若未收到确认，可在本标签页使用相同金额重试。',
+      })
     } finally {
       setRechargeSubmitting(false)
     }
@@ -492,7 +494,7 @@ export default function UsersView() {
       <Dialog
         open={rechargeTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRechargeTarget(null)
+          if (!open && !rechargeSubmitting) setRechargeTarget(null)
         }}
       >
         <DialogContent className="max-w-xl">
@@ -537,6 +539,7 @@ export default function UsersView() {
                 <Button
                   type="button"
                   variant="outline"
+                  disabled={rechargeSubmitting}
                   onClick={() => setRechargeTarget(null)}
                 >
                   取消

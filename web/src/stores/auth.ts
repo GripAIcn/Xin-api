@@ -11,6 +11,7 @@ interface AuthState {
   isAdmin: boolean
   // 首次登录或被管理员重置密码后为 true，需先完成改密
   mustChangePassword: boolean
+  validationFailed: boolean
   isValidating: boolean
   isAuthenticated: boolean
   login: (username: string, password: string) => Promise<void>
@@ -41,6 +42,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
   isAdmin: readStoredAuth('role') === 'admin',
   mustChangePassword: false,
   // 冷启动带 token 时先标记为校验中，路由需等待校验完成再判断角色
+  validationFailed: false,
   isValidating: !!storedToken,
   isAuthenticated: !!storedToken,
 
@@ -74,6 +76,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       isAdmin: false,
       mustChangePassword: false,
       isAuthenticated: false,
+      validationFailed: false,
     })
     if (window.location.pathname !== '/login') {
       window.location.assign('/login')
@@ -126,7 +129,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       return false
     }
 
-    set({ isValidating: true })
+    set({ isValidating: true, validationFailed: false })
     try {
       const profile = await get().fetchProfile()
       if (profile) {
@@ -136,8 +139,8 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         set({ role, isAdmin: role === 'admin' })
         return true
       }
-      // 验证失败（包括网络错误、401 等），清除 token 并跳转到登录页
-      get().logout()
+      // 明确的认证失败已由拦截器处理；临时故障保留凭证，允许用户重试。
+      set({ validationFailed: true })
       return false
     } finally {
       set({ isValidating: false })

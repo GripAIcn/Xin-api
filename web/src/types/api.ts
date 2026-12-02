@@ -67,6 +67,7 @@ export interface AdminResetPasswordRequest {
 
 export interface RechargeBalanceRequest {
   amount: number
+  operation_id?: string
 }
 
 // === Channel ===

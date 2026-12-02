@@ -1,0 +1,120 @@
+package postgresql
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"Xin-api/internal/model"
+	"Xin-api/internal/requestctx"
+)
+
+func TestRechargeTransaction(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = conn.Close() })
+	for _, ddl := range []string{
+		"CREATE TABLE users (id INTEGER PRIMARY KEY, balance NUMERIC NOT NULL, updated_at DATETIME)",
+		`CREATE TABLE request_logs (id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, recharge_operation_id TEXT,
+			user_id INTEGER, retry_channels TEXT, model TEXT NOT NULL, log_type TEXT NOT NULL, status TEXT NOT NULL, usage_source TEXT NOT NULL,
+			total_cost NUMERIC NOT NULL, currency TEXT NOT NULL, client_ip TEXT, started_at DATETIME, completed_at DATETIME, created_at DATETIME)`,
+		"CREATE UNIQUE INDEX uq_recharge_operation ON request_logs(recharge_operation_id) WHERE recharge_operation_id IS NOT NULL",
+		"INSERT INTO users(id, balance) VALUES (1, 10), (2, 0)",
+	} {
+		if err := db.Exec(ddl).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recharge := Recharge{Amount: model.MoneyFromFloat(1.25), StartedAt: time.Now()}
+	operationID := "0123456789abcdef0123456789abcdef"
+	recharge.OperationID = &operationID
+	post := func(id int64) (*model.User, error) {
+		recharge.RequestID = requestctx.NewRequestID()
+		return NewUserRepo(db).RechargeBalance(context.Background(), id, recharge)
+	}
+	// 流水已插入后更新不存在的用户，事务必须连同幂等标识一起回滚。
+	if _, err := post(3); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("missing user: %v", err)
+	}
+	for range 2 {
+		user, err := post(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireMoney(t, user.Balance, "11.25")
+	}
+	if _, err := post(2); !errors.Is(err, ErrRechargeConflict) {
+		t.Fatalf("key reused for another user: %v", err)
+	}
+	recharge.Amount = model.MoneyFromFloat(5)
+	if _, err := post(1); !errors.Is(err, ErrRechargeConflict) {
+		t.Fatalf("key reused for another amount: %v", err)
+	}
+	// 旧客户端不传操作标识，每次都是独立充值。
+	recharge.OperationID = nil
+	for _, want := range []string{"16.25", "21.25"} {
+		user, err := post(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireMoney(t, user.Balance, want)
+	}
+	var entries int64
+	if err := db.Model(&model.RequestLog{}).Count(&entries).Error; err != nil || entries != 3 {
+		t.Fatalf("expected three committed entries, got %d: %v", entries, err)
+	}
+}
+
+func TestPostgresConcurrentRecharge(t *testing.T) {
+	db := newIsolatedPostgres(t)
+	if err := db.AutoMigrate(&model.User{}, &model.RequestLog{}); err != nil {
+		t.Fatal(err)
+	}
+	user := model.User{Username: "tester", Password: "unused", Currency: model.CurrencyCNY}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	repo := NewUserRepo(db)
+	start := make(chan struct{})
+	sharedKey := "11111111111111111111111111111111"
+	var wg sync.WaitGroup
+	for i := range 12 {
+		key := sharedKey
+		if i >= 6 {
+			key = requestctx.NewRequestID()[len(requestctx.RequestIDPrefix):]
+		}
+		wg.Add(1)
+		go func(key string) {
+			defer wg.Done()
+			<-start
+			req := Recharge{Amount: model.MoneyFromFloat(1.25), RequestID: requestctx.NewRequestID(), OperationID: &key, StartedAt: time.Now()}
+			if _, err := repo.RechargeBalance(context.Background(), int64(user.ID), req); err != nil {
+				t.Errorf("concurrent credit: %v", err)
+			}
+		}(key)
+	}
+	close(start)
+	wg.Wait()
+	if err := db.First(&user, user.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	requireMoney(t, user.Balance, "8.75")
+	var entries int64
+	if err := db.Model(&model.RequestLog{}).Count(&entries).Error; err != nil || entries != 7 {
+		t.Fatalf("expected seven committed entries, got %d: %v", entries, err)
+	}
+}

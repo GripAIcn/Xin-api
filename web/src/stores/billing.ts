@@ -13,12 +13,13 @@ interface BillingState {
   error: string | null
   // 合并筛选条件与分页参数拉取列表
   fetchList: () => Promise<void>
-  // 局部更新筛选条件并回到第一页
-  setFilter: (partial: BillingLogQuery) => void
-  resetFilters: () => void
+  // 替换已应用的筛选条件并回到第一页
+  setFilter: (filters: BillingLogQuery) => void
   setPage: (page: number) => void
   setPageSize: (pageSize: number) => void
 }
+
+let requestSeq = 0
 
 export const useBillingStore = create<BillingState>()((set, get) => ({
   list: [],
@@ -30,6 +31,7 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
   error: null,
 
   fetchList: async () => {
+    const seq = ++requestSeq
     set({ loading: true, error: null })
     const { filters, page, pageSize } = get()
     try {
@@ -38,6 +40,7 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
         page,
         page_size: pageSize,
       })
+      if (seq !== requestSeq) return
       set({
         list: data?.list ?? [],
         total: data?.total ?? 0,
@@ -46,6 +49,7 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
         loading: false,
       })
     } catch (e) {
+      if (seq !== requestSeq) return
       set({
         loading: false,
         error: e instanceof Error && e.message ? e.message : '加载账单列表失败',
@@ -54,12 +58,8 @@ export const useBillingStore = create<BillingState>()((set, get) => ({
     }
   },
 
-  setFilter: (partial) => {
-    set((state) => ({ filters: { ...state.filters, ...partial }, page: 1 }))
-  },
-
-  resetFilters: () => {
-    set({ filters: {}, page: 1 })
+  setFilter: (filters) => {
+    set({ filters, page: 1 })
   },
 
   setPage: (page) => {

@@ -5,9 +5,9 @@ const stats = [
     detail: 'OpenAI · Anthropic · Gemini',
   },
   {
-    value: '4 维',
-    label: '智能路由',
-    detail: '健康度 · 延迟 · 成本 · 限流',
+    value: '2 级',
+    label: '渠道选择',
+    detail: '先按优先级筛选，再按权重轮询',
   },
   {
     value: '1 条',

@@ -47,7 +47,10 @@ func (r *logRepo) Create(ctx context.Context, log *model.RequestLog) error {
 }
 
 func (r *logRepo) CreatePayload(ctx context.Context, payload *model.RequestPayload) error {
-	return r.db.WithContext(ctx).Create(payload).Error
+	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "request_id"}, {Name: "created_at"}},
+		DoNothing: true,
+	}).Create(payload).Error
 }
 
 func (r *logRepo) CreateAudit(ctx context.Context, audit *model.AuditLog) error {
@@ -56,12 +59,30 @@ func (r *logRepo) CreateAudit(ctx context.Context, audit *model.AuditLog) error 
 
 // CreateWithBilling 同一事务内：写日志 → 锁定用户余额 → 扣减（允许为负）→ 写计费流水。
 // 说明：本层不做余额下限拦截，余额不足时照常扣成负数，由下一次请求的准入校验拒绝；
-// billing_records.request_id 有 UNIQUE 约束，重复写入会报错（正常防护）；
+// 同一请求再次结算时返回首次入账的快照；
 // 不显式写入 total_tokens（数据库生成列，只读）。
 func (r *logRepo) CreateWithBilling(ctx context.Context, log *model.RequestLog, billing *model.BillingRecord) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(log).Error; err != nil {
-			return err
+		insert := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "request_id"}},
+			DoNothing: true,
+		}).Create(log)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected == 0 {
+			// 只有已完成同一笔消费的事务才可重放，其他类型的同 ID 日志仍报错。
+			var original model.RequestLog
+			if err := tx.Where("request_id = ? AND log_type = ? AND user_id = ? AND model = ?",
+				log.RequestID, model.LogTypeConsumption, billing.UserID, billing.Model).Take(&original).Error; err != nil {
+				return err
+			}
+			var settled model.BillingRecord
+			if err := tx.Where("request_id = ? AND user_id = ?", original.RequestID, billing.UserID).Take(&settled).Error; err != nil {
+				return err
+			}
+			*log, *billing = original, settled
+			return nil
 		}
 
 		var user model.User

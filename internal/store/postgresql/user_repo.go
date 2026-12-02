@@ -3,8 +3,10 @@ package postgresql
 import (
 	"context"
 	"errors"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"Xin-api/internal/model"
 )
@@ -28,8 +30,8 @@ type UserRepo interface {
 	UpdateProfile(ctx context.Context, id uint, email *string, phone *string) error
 	// UpdateStatus 更新用户状态
 	UpdateStatus(ctx context.Context, id uint, status string) error
-	// RechargeBalance 原子累加用户余额（只增不减）
-	RechargeBalance(ctx context.Context, id uint, amount model.Money) error
+	// RechargeBalance 同一事务写入充值流水并增加余额，重复操作返回当前用户。
+	RechargeBalance(ctx context.Context, id int64, recharge Recharge) (*model.User, error)
 }
 
 type userRepo struct {
@@ -118,6 +120,69 @@ func (r *userRepo) UpdateStatus(ctx context.Context, id uint, status string) err
 	return nil
 }
 
-func (r *userRepo) RechargeBalance(ctx context.Context, id uint, amount model.Money) error {
-	return r.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", id).Update("balance", gorm.Expr("balance + ?", amount)).Error
+// Recharge 描述单笔管理员充值。OperationID 为空时兼容未传操作标识的客户端。
+type Recharge struct {
+	Amount      model.Money
+	RequestID   string
+	OperationID *string
+	ClientIP    *string
+	StartedAt   time.Time
+}
+
+var ErrRechargeConflict = errors.New("recharge operation already used with different parameters")
+
+func (r *userRepo) RechargeBalance(ctx context.Context, id int64, recharge Recharge) (*model.User, error) {
+	var user model.User
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		entry := model.RequestLog{
+			RequestID:           recharge.RequestID,
+			RechargeOperationID: recharge.OperationID,
+			UserID:              &id,
+			LogType:             model.LogTypeRecharge,
+			Status:              model.LogStatusSuccess,
+			UsageSource:         model.UsageSourceUpstream,
+			TotalCost:           recharge.Amount,
+			Currency:            model.CurrencyCNY,
+			ClientIP:            recharge.ClientIP,
+			StartedAt:           &recharge.StartedAt,
+			CompletedAt:         &now,
+		}
+		insert := tx.Select("RequestID", "RechargeOperationID", "UserID", "Model", "LogType", "Status",
+			"UsageSource", "TotalCost", "Currency", "ClientIP", "StartedAt", "CompletedAt", "CreatedAt")
+		if recharge.OperationID != nil {
+			insert = insert.Clauses(clause.OnConflict{
+				Columns:     []clause.Column{{Name: "recharge_operation_id"}},
+				TargetWhere: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "recharge_operation_id IS NOT NULL"}}},
+				DoNothing:   true,
+			})
+		}
+		inserted := insert.Create(&entry)
+		if inserted.Error != nil {
+			return inserted.Error
+		}
+		if recharge.OperationID != nil && inserted.RowsAffected == 0 {
+			var existing model.RequestLog
+			if err := tx.Select("user_id", "total_cost").Where("recharge_operation_id = ?", *recharge.OperationID).Take(&existing).Error; err != nil {
+				return err
+			}
+			if existing.UserID == nil || *existing.UserID != id || !existing.TotalCost.Equal(recharge.Amount.Decimal) {
+				return ErrRechargeConflict
+			}
+			return tx.First(&user, id).Error
+		}
+		updated := tx.Model(&user).Clauses(clause.Returning{}).Where("id = ?", id).
+			Update("balance", gorm.Expr("balance + ?", recharge.Amount))
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
 }
