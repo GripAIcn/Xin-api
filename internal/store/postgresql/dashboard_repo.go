@@ -77,6 +77,20 @@ const requestCostCNY = `CASE
 		)
 	END`
 
+// A provisional log can retain inconsistent duration counters. Trust the logged
+// write total and classify durations only when the details fit that same request.
+const cacheWriteDetailsFit = `CAST(COALESCE(l.cache_write_short_tokens, 0) AS numeric)
+	+ COALESCE(l.cache_write_long_tokens, 0) + COALESCE(l.cache_write_unclassified_tokens, 0) <= l.cache_creation_tokens`
+
+const dashboardTokenDetails = `CAST(COALESCE(SUM(l.cached_input_tokens), 0) AS bigint) AS cached_input_tokens,
+		CAST(COALESCE(SUM(l.cache_creation_tokens), 0) AS bigint) AS cache_creation_tokens,
+		CAST(COALESCE(SUM(l.cache_write_short_tokens) FILTER (WHERE ` + cacheWriteDetailsFit + `), 0) AS bigint) AS cache_write_short_tokens,
+		CAST(COALESCE(SUM(l.cache_write_long_tokens) FILTER (WHERE ` + cacheWriteDetailsFit + `), 0) AS bigint) AS cache_write_long_tokens,
+		CAST(COALESCE(SUM(CASE WHEN ` + cacheWriteDetailsFit + `
+			THEN l.cache_creation_tokens - COALESCE(l.cache_write_short_tokens, 0) - COALESCE(l.cache_write_long_tokens, 0)
+			ELSE l.cache_creation_tokens END), 0) AS bigint) AS cache_write_unclassified_tokens,
+		CAST(COALESCE(SUM(l.reasoning_tokens) FILTER (WHERE l.reasoning_tokens BETWEEN 0 AND l.output_tokens), 0) AS bigint) AS reasoning_tokens`
+
 // Stats 一次性汇总概览 / 趋势 / 模型排行 / 渠道排行 / 错误排行
 func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeUserID *int64) (*model.DashboardStats, error) {
 	rangeKey := q.Range
@@ -105,6 +119,7 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		COALESCE(SUM(l.input_tokens), 0)::bigint AS input_tokens,
 		COALESCE(SUM(l.output_tokens), 0)::bigint AS output_tokens,
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
+		` + dashboardTokenDetails + `,
 		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost,
 		COALESCE(AVG(l.latency_ms), 0)::float8 AS avg_latency_ms,
 		COALESCE(AVG(l.ttft_ms), 0)::float8 AS avg_ttft_ms,
@@ -125,6 +140,7 @@ func (r *dashboardRepo) Stats(ctx context.Context, q form.DashboardQuery, scopeU
 		COALESCE(SUM(l.input_tokens), 0)::bigint AS input_tokens,
 		COALESCE(SUM(l.output_tokens), 0)::bigint AS output_tokens,
 		COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
+		` + dashboardTokenDetails + `,
 		COALESCE(SUM(` + requestCostCNY + `), 0) AS total_cost
 	` + requestCostFrom + ` WHERE ` + where + ` GROUP BY ` + bucketExpr + ` ORDER BY bucket_start ASC`
 	if err := r.db.WithContext(ctx).Raw(trendSQL, args...).Scan(&stats.Trend).Error; err != nil {

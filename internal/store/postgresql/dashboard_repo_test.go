@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -65,7 +66,51 @@ func dashboardSQLMatcher(expectedSQL, actualSQL string) error {
 			return fmt.Errorf("SQL 缺少片段 %q，实际 SQL: %s", fragment, actualSQL)
 		}
 	}
+	if (expectedSQL == "overview" || expectedSQL == "trend") && !strings.Contains(actualSQL, dashboardTokenDetails) {
+		return fmt.Errorf("%s 缺少缓存和推理用量统计", expectedSQL)
+	}
 	return nil
+}
+
+func TestDashboardTokenDetailsPerRequest(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	// Run the same aggregate used by both queries against mixed generations of logs.
+	const sample = `WITH logs(cached_input_tokens, cache_creation_tokens, cache_write_short_tokens,
+		cache_write_long_tokens, cache_write_unclassified_tokens, reasoning_tokens, output_tokens) AS (VALUES
+		(5,  12, 3,    7,    2,    8,  9),  -- complete split
+		(10,  7, NULL, NULL, NULL, 3,  3),  -- legacy total only
+		(0,   8, 2,    NULL, NULL, 1,  4),  -- partially classified
+		(1,   4, 3,    5,    NULL, 17, 12), -- conflicting durations and excess reasoning
+		(0,   0, 1,    NULL, NULL, -1, 20), -- provisional detail without a valid total
+		(3,   4, 2,    NULL, 3,    0,  1)   -- explicit unclassified count conflicts too
+	) SELECT ` + dashboardTokenDetails + ` FROM logs l`
+	for _, tc := range []struct {
+		name, where string
+		want        model.DashboardTokenDetails
+	}{
+		{"mixed", "", model.DashboardTokenDetails{CachedInputTokens: 19, CacheCreationTokens: 35,
+			CacheWriteShortTokens: 5, CacheWriteLongTokens: 7, CacheWriteUnclassifiedTokens: 23, ReasoningTokens: 12}},
+		{"empty", " WHERE 1=0", model.DashboardTokenDetails{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got model.DashboardTokenDetails
+			if err := db.Raw(sample + tc.where).Scan(&got).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("token details = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }
 
 func newDashboardTestRepo(t *testing.T) (DashboardRepo, sqlmock.Sqlmock) {
@@ -99,13 +144,15 @@ func TestDashboardRepoStatsUsesCNYSettlement(t *testing.T) {
 	mock.ExpectQuery("overview").WillReturnRows(sqlmock.NewRows([]string{
 		"request_count", "success_count", "error_count", "success_rate",
 		"input_tokens", "output_tokens", "total_tokens", "total_cost",
+		"cached_input_tokens", "cache_creation_tokens", "cache_write_short_tokens", "cache_write_long_tokens", "cache_write_unclassified_tokens", "reasoning_tokens",
 		"avg_latency_ms", "avg_ttft_ms", "ttft_sample_count",
-	}).AddRow(int64(10), int64(9), int64(1), 0.9, int64(100), int64(200), int64(300), "72.50000000", 120.5, 30.2, int64(6)))
+	}).AddRow(int64(10), int64(9), int64(1), 0.9, int64(100), int64(200), int64(300), "72.50000000", 27, 18, 2, 7, 9, 13, 120.5, 30.2, int64(6)))
 
 	mock.ExpectQuery("trend").WillReturnRows(sqlmock.NewRows([]string{
 		"bucket_start", "request_count", "success_count", "error_count",
 		"input_tokens", "output_tokens", "total_tokens", "total_cost",
-	}).AddRow(now, int64(10), int64(9), int64(1), int64(100), int64(200), int64(300), "72.50000000"))
+		"cached_input_tokens", "cache_creation_tokens", "cache_write_short_tokens", "cache_write_long_tokens", "cache_write_unclassified_tokens", "reasoning_tokens",
+	}).AddRow(now, int64(10), int64(9), int64(1), int64(100), int64(200), int64(300), "72.50000000", 27, 18, 2, 7, 9, 13))
 
 	mock.ExpectQuery("models").WillReturnRows(sqlmock.NewRows([]string{
 		"model", "request_count", "total_tokens", "total_cost",
@@ -143,6 +190,11 @@ func TestDashboardRepoStatsUsesCNYSettlement(t *testing.T) {
 		t.Fatalf("趋势点数 = %d, 期望 1", len(stats.Trend))
 	}
 	requireMoney(t, stats.Trend[0].TotalCost, "72.5")
+	wantDetails := model.DashboardTokenDetails{CachedInputTokens: 27, CacheCreationTokens: 18,
+		CacheWriteShortTokens: 2, CacheWriteLongTokens: 7, CacheWriteUnclassifiedTokens: 9, ReasoningTokens: 13}
+	if stats.Overview.DashboardTokenDetails != wantDetails || stats.Trend[0].DashboardTokenDetails != wantDetails {
+		t.Fatalf("token details not mapped: overview=%+v trend=%+v", stats.Overview.DashboardTokenDetails, stats.Trend[0].DashboardTokenDetails)
+	}
 	if len(stats.TopModels) != 1 {
 		t.Fatalf("模型排行数 = %d, 期望 1", len(stats.TopModels))
 	}

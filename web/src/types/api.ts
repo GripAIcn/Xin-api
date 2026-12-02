@@ -605,15 +605,24 @@ export interface AggregateChannelMetricsResult {
 
 export type DashboardRange = 'today' | '7d' | '30d'
 
+interface DashboardTokenUsage {
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  cached_input_tokens?: number
+  cache_creation_tokens?: number
+  cache_write_short_tokens?: number
+  cache_write_long_tokens?: number
+  cache_write_unclassified_tokens?: number
+  reasoning_tokens?: number
+}
+
 // 概览指标（所选时间范围聚合）
-export interface DashboardOverview {
+export interface DashboardOverview extends DashboardTokenUsage {
   request_count: number
   success_count: number
   error_count: number
   success_rate: number // 0~1 小数
-  input_tokens: number
-  output_tokens: number
-  total_tokens: number
   total_cost: number
   currency: string
   avg_latency_ms: number
@@ -622,14 +631,11 @@ export interface DashboardOverview {
 }
 
 // 趋势分桶点（今日按小时、近 N 天按天）
-export interface DashboardTrendPoint {
+export interface DashboardTrendPoint extends DashboardTokenUsage {
   bucket_start: string
   request_count: number
   success_count: number
   error_count: number
-  input_tokens: number
-  output_tokens: number
-  total_tokens: number
   total_cost: number
 }
 

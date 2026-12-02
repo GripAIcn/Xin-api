@@ -2,6 +2,16 @@ package model
 
 import "time"
 
+// DashboardTokenDetails records the cache portions of input and the reasoning portion of output.
+type DashboardTokenDetails struct {
+	CachedInputTokens            int64 `gorm:"column:cached_input_tokens" json:"cached_input_tokens"`
+	CacheCreationTokens          int64 `gorm:"column:cache_creation_tokens" json:"cache_creation_tokens"`
+	CacheWriteShortTokens        int64 `gorm:"column:cache_write_short_tokens" json:"cache_write_short_tokens"`
+	CacheWriteLongTokens         int64 `gorm:"column:cache_write_long_tokens" json:"cache_write_long_tokens"`
+	CacheWriteUnclassifiedTokens int64 `gorm:"column:cache_write_unclassified_tokens" json:"cache_write_unclassified_tokens"`
+	ReasoningTokens              int64 `gorm:"column:reasoning_tokens" json:"reasoning_tokens"`
+}
+
 // DashboardOverview 仪表盘概览指标（所选时间范围内 request_logs 聚合）
 type DashboardOverview struct {
 	RequestCount int64   `gorm:"column:request_count" json:"request_count"`
@@ -12,6 +22,7 @@ type DashboardOverview struct {
 	InputTokens  int64 `gorm:"column:input_tokens" json:"input_tokens"`
 	OutputTokens int64 `gorm:"column:output_tokens" json:"output_tokens"`
 	TotalTokens  int64 `gorm:"column:total_tokens" json:"total_tokens"`
+	DashboardTokenDetails
 
 	TotalCost       Money   `gorm:"column:total_cost" json:"total_cost"`
 	Currency        string  `gorm:"column:currency" json:"currency"`
@@ -29,7 +40,8 @@ type DashboardTrendPoint struct {
 	InputTokens  int64     `gorm:"column:input_tokens" json:"input_tokens"`
 	OutputTokens int64     `gorm:"column:output_tokens" json:"output_tokens"`
 	TotalTokens  int64     `gorm:"column:total_tokens" json:"total_tokens"`
-	TotalCost    Money     `gorm:"column:total_cost" json:"total_cost"`
+	DashboardTokenDetails
+	TotalCost Money `gorm:"column:total_cost" json:"total_cost"`
 }
 
 // DashboardModelRank 模型调用排行项

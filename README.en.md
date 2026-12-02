@@ -189,7 +189,7 @@ Try Xin API Admin Dashboard at [http://api.gripai.cn/](http://api.gripai.cn/)
 
 ### Admin Dashboard Features
 
-- **📊 Dashboard**: Overview of requests / success rate / token usage / cost / average time to first token (today, last 7 days, last 30 days), with request, token, and cost trends plus model, channel, and error rankings
+- **📊 Dashboard**: Overview of requests / success rate / token usage / cost / average time to first token (today, last 7 days, last 30 days), with stacked token usage by ordinary input, cache reads, cache writes, and output. The dashboard also shows the share of input tokens served from cache, request and cost trends, and model, channel, and error rankings
 - **Model catalog** lets users search available models, copy a model ID for API requests, and see which routes are free or billed at each multiplier.
 - **🔑 API Key Management**: Distribute, list, and revoke the current user's API keys
 - **📋 Request Logs**: Filter by time, user, model, channel, status, and log type; inspect billing details for each request

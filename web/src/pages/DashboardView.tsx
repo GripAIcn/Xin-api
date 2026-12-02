@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect } from 'react'
 import {
   Activity,
   CalendarDays,
-  ChartNoAxesCombined,
   CircleCheck,
   CircleAlert,
   Coins,
@@ -14,11 +13,10 @@ import {
 } from 'lucide-react'
 
 import { DashboardRanking } from '@/components/DashboardRankings'
-import DashboardTrendChart from '@/components/DashboardTrendChart'
+import DashboardUsage from '@/components/DashboardUsage'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { dashboardBuckets, type UsageMetric } from '@/lib/dashboard-trend'
 import { compactNumber, formatMoney, formatTime, numberText, percent } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth'
@@ -30,12 +28,6 @@ const ranges: { value: DashboardRange; label: string }[] = [
   { value: '7d', label: '近 7 天' },
   { value: '30d', label: '近 30 天' },
 ]
-
-const metrics = {
-  request_count: { label: '请求量', color: 'var(--color-primary)' },
-  total_tokens: { label: 'Token 用量', color: 'var(--color-chart-2)' },
-  total_cost: { label: '费用', color: 'var(--color-violet-500)' },
-} satisfies Record<UsageMetric, { label: string; color: string }>
 
 const day = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' })
 const time = new Intl.DateTimeFormat('zh-CN', {
@@ -56,49 +48,33 @@ function periodText(stats: DashboardStats) {
 export default function DashboardView() {
   const isAdmin = useAuthStore((s) => s.isAdmin)
   const { range, stats, loading, error, setRange, fetchStats } = useDashboardStore()
-  const [metric, setMetric] = useState<UsageMetric>('request_count')
 
   useEffect(() => {
     void fetchStats(range)
   }, [fetchStats, range])
 
-  const buckets = useMemo(() => dashboardBuckets(stats), [stats])
   const overview = stats?.overview
   const ttftSamples = overview?.ttft_sample_count
   const hasTTFT = ttftSamples === undefined ? (overview?.avg_ttft_ms ?? 0) > 0 : ttftSamples > 0
   const currency = overview?.currency ?? 'CNY'
   const awaitingData = !stats && !error
   const ScopeIcon = isAdmin ? Globe2 : UserRound
-  const unit = range === 'today' ? '小时' : '日'
-  const selected = metrics[metric]
-  const displayValue = (value: number) =>
-    metric === 'total_cost' ? formatMoney(value, currency) : numberText(value)
-  const points = buckets.map((bucket) => ({
-    label: bucket.label,
-    value: bucket[metric],
-    title: `${bucket.label} · ${selected.label} ${displayValue(bucket[metric])}`,
-  }))
-  const peak = Math.max(0, ...points.map((point) => point.value))
-  const requestPeak = Math.max(0, ...buckets.map((bucket) => bucket.request_count))
-
   const cards = [
+    {
+      label: '请求总数',
+      icon: Activity,
+      color: 'text-blue-700 bg-blue-500/10 dark:text-blue-400',
+      value: overview && numberText(overview.request_count),
+      detail:
+        overview &&
+        `成功 ${numberText(overview.success_count)} · 失败 ${numberText(overview.error_count)}`,
+    },
     {
       label: '成功率',
       icon: CircleCheck,
       color: 'text-emerald-700 bg-emerald-500/10 dark:text-emerald-400',
       value: overview?.request_count ? percent(overview.success_rate) : '—',
-      detail:
-        overview &&
-        `${numberText(overview.success_count)} 成功 · ${numberText(overview.error_count)} 失败`,
-    },
-    {
-      label: 'Token 用量',
-      icon: Hash,
-      color: 'text-teal-700 bg-teal-500/10 dark:text-teal-400',
-      value: overview && compactNumber(overview.total_tokens),
-      detail:
-        overview &&
-        `输入 ${compactNumber(overview.input_tokens)} · 输出 ${compactNumber(overview.output_tokens)}`,
+      detail: '成功请求占比',
     },
     {
       label: '累计费用',
@@ -202,34 +178,24 @@ export default function DashboardView() {
             <div className="col-span-2 flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-blue-600 bg-linear-to-br from-blue-600 to-blue-800 p-4 text-white dark:border-blue-700 dark:from-blue-700 dark:to-blue-900 @min-[38rem]:col-span-1 @min-[38rem]:row-span-2 @min-[58rem]:row-span-1">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <span className="grid size-7 place-items-center rounded-lg bg-white/15">
-                  <Activity aria-hidden className="size-4" />
+                  <Hash aria-hidden className="size-4" />
                 </span>
-                请求总数
+                Token 总用量
               </div>
               {awaitingData ? (
                 <Skeleton className="h-9 w-20 bg-white/20" />
               ) : (
                 <p
                   className="text-3xl leading-tight font-semibold tabular-nums tracking-tight [overflow-wrap:anywhere]"
-                  title={numberText(overview?.request_count ?? 0)}
+                  title={numberText(overview?.total_tokens ?? 0)}
                 >
-                  {numberText(overview?.request_count ?? 0)}
+                  {compactNumber(overview?.total_tokens ?? 0)}
                 </p>
               )}
-              <div className="flex items-end justify-between gap-2">
-                <span className="text-xs text-blue-100">按{unit}统计</span>
-                {requestPeak > 0 && (
-                  <div aria-hidden className="flex h-6 w-2/5 max-w-24 items-end gap-px">
-                    {buckets.map((bucket, index) => (
-                      <span
-                        key={index}
-                        className="min-w-0 flex-1 rounded-t-[2px] bg-white/60"
-                        style={{ height: `${(bucket.request_count / requestPeak) * 100}%` }}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
+              <p className="min-h-4 text-xs leading-4 text-blue-100">
+                {overview &&
+                  `输入 ${compactNumber(overview.input_tokens)} · 输出 ${compactNumber(overview.output_tokens)}`}
+              </p>
             </div>
             {cards.map(({ label, icon: Icon, color, value, detail }) => (
               <Card key={label} className="min-w-0 gap-3 p-4">
@@ -253,89 +219,22 @@ export default function DashboardView() {
             ))}
           </section>
 
+          <DashboardUsage stats={stats} range={range} loading={awaitingData} />
           <div
             className={cn(
-              'grid items-stretch gap-4',
-              isAdmin && '@min-[54rem]:grid-cols-[minmax(0,1.8fr)_minmax(16rem,1fr)]',
+              'grid gap-4 @min-[40rem]:grid-cols-2',
+              isAdmin && '@min-[54rem]:grid-cols-3',
             )}
           >
-            <Card className="min-w-0 gap-0 p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold tracking-tight">用量趋势</h2>
-                  <p className="mt-1 text-xs text-muted-foreground">按{unit}统计</p>
-                </div>
-                <div
-                  role="group"
-                  aria-label="趋势指标"
-                  className="inline-flex rounded-lg bg-muted p-1"
-                >
-                  {(Object.keys(metrics) as UsageMetric[]).map((key) => (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-pressed={metric === key}
-                      className="rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
-                      onClick={() => setMetric(key)}
-                    >
-                      {metrics[key].label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="my-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    aria-hidden
-                    className="h-0.5 w-4 rounded-full"
-                    style={{ backgroundColor: selected.color }}
-                  />
-                  {selected.label}
-                  {metric === 'total_cost' && `（${currency}）`}
-                </span>
-                {points.length > 0 && (
-                  <span>
-                    单{unit}峰值{' '}
-                    <strong className="ml-1 font-semibold text-foreground tabular-nums">
-                      {displayValue(peak)}
-                    </strong>
-                  </span>
-                )}
-              </div>
-              {awaitingData ? (
-                <Skeleton className="h-[232px] w-full" />
-              ) : points.length ? (
-                <DashboardTrendChart
-                  key={range}
-                  data={points}
-                  color={selected.color}
-                  formatValue={metric === 'total_cost' ? displayValue : compactNumber}
-                  integerTicks={metric !== 'total_cost'}
-                  ariaLabel={`${selected.label}趋势`}
-                />
-              ) : (
-                <div className="grid min-h-[232px] place-content-center justify-items-center gap-3 rounded-lg bg-muted/35 text-sm text-muted-foreground">
-                  <ChartNoAxesCombined aria-hidden className="size-7" />
-                  此时段暂无请求
-                </div>
-              )}
-            </Card>
+            <DashboardRanking kind="model" stats={stats} loading={awaitingData} isAdmin={isAdmin} />
             {isAdmin && (
               <DashboardRanking
-                kind="model"
+                kind="channel"
                 stats={stats}
                 loading={awaitingData}
                 isAdmin={isAdmin}
               />
             )}
-          </div>
-          <div className="grid gap-4 @min-[40rem]:grid-cols-2">
-            <DashboardRanking
-              kind={isAdmin ? 'channel' : 'model'}
-              stats={stats}
-              loading={awaitingData}
-              isAdmin={isAdmin}
-            />
             <DashboardRanking kind="error" stats={stats} loading={awaitingData} isAdmin={isAdmin} />
           </div>
         </>

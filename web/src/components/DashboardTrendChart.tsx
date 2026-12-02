@@ -6,17 +6,128 @@ export interface TrendDatum {
   title: string
 }
 
-interface DashboardTrendChartProps {
-  data: TrendDatum[]
+export interface TrendSeries {
+  label: string
   color: string
+  values: readonly (number | null)[]
+}
+
+type DashboardTrendChartProps = {
   formatValue: (value: number) => string
   ariaLabel: string
   integerTicks?: boolean
-}
+} & (
+  | { data: TrendDatum[]; color: string }
+  | {
+      labels: readonly string[]
+      series: readonly TrendSeries[]
+      kind?: 'line' | 'stacked-bar'
+      formatPointValue?: (value: number) => string
+      maxValue?: number
+    }
+)
 
 const HEIGHT = 232
 const TOP = 12
 const BASELINE = HEIGHT - 30
+
+type Scale = (value: number) => number
+
+function SeriesLine({
+  series,
+  x,
+  y,
+  last,
+  selected,
+  areaFill,
+}: {
+  series: TrendSeries
+  x: Scale
+  y: Scale
+  last: number
+  selected: number | null
+  areaFill?: string
+}) {
+  const { color, values } = series
+  const segments: string[] = []
+  const isolated: number[] = []
+  for (let i = 0; i <= last; i++) {
+    const value = values[i]
+    if (value == null) continue
+    const startsLine = values[i - 1] == null
+    segments.push(`${startsLine ? 'M' : 'L'}${x(i)},${y(value)}`)
+    if (startsLine && (i === last || values[i + 1] == null)) isolated.push(i)
+  }
+  const path = segments.join(' ')
+  const active = selected === null ? null : values[selected]
+  return (
+    <g>
+      {areaFill && last > 0 && (
+        <path d={`${path} L${x(last)},${BASELINE} L${x(0)},${BASELINE} Z`} fill={areaFill} />
+      )}
+      <path
+        d={path}
+        fill="none"
+        stroke={color}
+        strokeWidth={2.5}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+      {isolated.map((i) => (
+        <circle key={i} cx={x(i)} cy={y(values[i]!)} r={3.5} fill={color} />
+      ))}
+      {active != null && selected !== null && (
+        <circle
+          cx={x(selected)}
+          cy={y(active)}
+          r={4.5}
+          fill={color}
+          stroke="var(--color-card)"
+          strokeWidth={2}
+        />
+      )}
+    </g>
+  )
+}
+
+function StackedBars({
+  series,
+  count,
+  width,
+  x,
+  y,
+}: {
+  series: readonly TrendSeries[]
+  count: number
+  width: number
+  x: Scale
+  y: Scale
+}) {
+  return Array.from({ length: count }, (_, i) => {
+    let total = 0
+    return (
+      <g key={i}>
+        {series.map(({ label, color, values }) => {
+          const value = values[i]
+          if (value == null || value <= 0) return null
+          const bottom = y(total)
+          total += value
+          const top = y(total)
+          return (
+            <rect
+              key={label}
+              x={x(i) - width / 2}
+              y={top}
+              width={width}
+              height={bottom - top}
+              fill={color}
+            />
+          )
+        })}
+      </g>
+    )
+  })
+}
 
 function axisTicks(peak: number, integerTicks: boolean) {
   if (peak === 0) return [0, 1]
@@ -30,13 +141,8 @@ function axisTicks(peak: number, integerTicks: boolean) {
   return Array.from({ length: intervals + 1 }, (_, i) => Number((i * step).toPrecision(12)))
 }
 
-export default function DashboardTrendChart({
-  data,
-  color,
-  formatValue,
-  ariaLabel,
-  integerTicks = false,
-}: DashboardTrendChartProps) {
+export default function DashboardTrendChart(props: DashboardTrendChartProps) {
+  const { formatValue, ariaLabel, integerTicks = false } = props
   const container = useRef<HTMLDivElement>(null)
   const gradient = useId()
   const [width, setWidth] = useState(320)
@@ -54,10 +160,22 @@ export default function DashboardTrendChart({
     return () => observer.disconnect()
   }, [])
 
-  const last = data.length - 1
+  const labels = 'labels' in props ? props.labels : props.data.map((point) => point.label)
+  const series =
+    'series' in props
+      ? props.series
+      : [{ label: ariaLabel, color: props.color, values: props.data.map((point) => point.value) }]
+  const last = labels.length - 1
   const index = Math.min(selected, last)
-  const current = data[index]
-  if (!current) {
+  const stacked = 'kind' in props && props.kind === 'stacked-bar'
+  const extents = labels.map((_, i) => {
+    const available = series.map(({ values }) => values[i]).filter((value) => value != null)
+    if (!available.length) return null
+    return stacked
+      ? available.reduce((sum, value) => sum + Math.max(0, value), 0)
+      : Math.max(0, ...available)
+  })
+  if (!extents.some((extent) => extent != null)) {
     return (
       <div
         ref={container}
@@ -69,27 +187,50 @@ export default function DashboardTrendChart({
     )
   }
 
-  const ticks = axisTicks(
-    data.reduce((max, point) => Math.max(max, point.value), 0),
-    integerTicks,
-  )
+  const peak = Math.max(...extents.map((value) => value ?? 0))
+  const ceiling = 'series' in props ? props.maxValue : undefined
+  const ticks =
+    ceiling !== undefined && ceiling > 0 && ceiling >= peak
+      ? [0, 0.25, 0.5, 0.75, 1].map((ratio) => ratio * ceiling)
+      : axisTicks(peak, integerTicks)
   const maximum = ticks[ticks.length - 1]!
   const left = Math.max(28, ...ticks.map((v) => formatValue(v).length * 7.5 + 10))
   const plotWidth = Math.max(1, width - left - 8)
-  const x = (i: number) => left + plotWidth * (last ? i / last : 0.5)
+  const bandWidth = plotWidth / labels.length
+  const x = (i: number) =>
+    stacked ? left + (i + 0.5) * bandWidth : left + plotWidth * (last ? i / last : 0.5)
   const y = (v: number) => BASELINE - (v / maximum) * (BASELINE - TOP)
-  const tickSpacing = Math.max(68, ...data.map((point) => point.label.length * 7.5 + 24))
+  const tickSpacing = Math.max(68, ...labels.map((label) => label.length * 7.5 + 24))
   const intervals = Math.max(1, Math.min(11, Math.floor(plotWidth / tickSpacing)))
   const stride = Math.max(1, Math.ceil(last / intervals))
-  const tickIndices = data.flatMap((_, i) =>
+  const tickIndices = labels.flatMap((_, i) =>
     i === 0 || i === last || (i % stride === 0 && last - i >= stride) ? [i] : [],
   )
-  const line = data.map((point, i) => `${i ? 'L' : 'M'}${x(i)},${y(point.value)}`).join(' ')
+  const formatPointValue = 'series' in props ? (props.formatPointValue ?? formatValue) : formatValue
+  const readings = series.map(({ label, color, values }) => {
+    const current = values[index]
+    return { label, color, text: current == null ? '暂无数据' : formatPointValue(current) }
+  })
+  const total = extents[index]
+  const totalLabel =
+    total != null && series.some(({ values }) => values[index] == null) ? '合计（已知项）' : '合计'
+  const totalText = total == null ? '暂无数据' : formatPointValue(total)
+  const currentTitle =
+    'data' in props
+      ? props.data[index]!.title
+      : [
+          labels[index],
+          ...readings.map(({ label, text }) => `${label} ${text}`),
+          ...(stacked ? [`${totalLabel} ${totalText}`] : []),
+        ].join(' · ')
   const inspecting = pointed || focused
 
   function selectPoint(event: PointerEvent<SVGSVGElement>) {
     const offset = event.clientX - event.currentTarget.getBoundingClientRect().left
-    setSelected(Math.max(0, Math.min(last, Math.round(((offset - left) / plotWidth) * last))))
+    const nearest = stacked
+      ? Math.floor((offset - left) / bandWidth)
+      : Math.round(((offset - left) / plotWidth) * last)
+    setSelected(Math.max(0, Math.min(last, nearest)))
     setPointed(true)
   }
 
@@ -100,7 +241,7 @@ export default function DashboardTrendChart({
     >
       <svg
         role="img"
-        aria-label={last ? ariaLabel : `${ariaLabel}，${current.title}`}
+        aria-label={last ? ariaLabel : `${ariaLabel}，${currentTitle}`}
         className="block w-full touch-pan-y text-muted-foreground"
         height={HEIGHT}
         fill="currentColor"
@@ -112,12 +253,14 @@ export default function DashboardTrendChart({
         }}
         onPointerCancel={() => setPointed(false)}
       >
-        <defs>
-          <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity={0.23} />
-            <stop offset="100%" stopColor={color} stopOpacity={0.025} />
-          </linearGradient>
-        </defs>
+        {'data' in props && (
+          <defs>
+            <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stopColor={props.color} stopOpacity={0.23} />
+              <stop offset="100%" stopColor={props.color} stopOpacity={0.025} />
+            </linearGradient>
+          </defs>
+        )}
         {ticks.map((v) => (
           <g key={v}>
             <line
@@ -133,27 +276,17 @@ export default function DashboardTrendChart({
             </text>
           </g>
         ))}
-        {last > 0 && (
-          <>
-            <path
-              d={`${line} L${x(last)},${BASELINE} L${x(0)},${BASELINE} Z`}
-              fill={`url(#${gradient})`}
-            />
-            <path
-              d={line}
-              fill="none"
-              stroke={color}
-              strokeWidth={2.5}
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            />
-          </>
-        )}
         {tickIndices.map((i) => {
-          const anchor = last && i === 0 ? 'start' : last && i === last ? 'end' : 'middle'
+          const halfLabelWidth = labels[i]!.length * 3.75
+          const anchor =
+            x(i) - halfLabelWidth < left
+              ? 'start'
+              : x(i) + halfLabelWidth > left + plotWidth
+                ? 'end'
+                : 'middle'
           return (
             <text key={i} x={x(i)} y={HEIGHT - 6} textAnchor={anchor}>
-              {data[i]?.label}
+              {labels[i]}
             </text>
           )
         })}
@@ -163,20 +296,31 @@ export default function DashboardTrendChart({
             x2={x(index)}
             y1={TOP}
             y2={BASELINE}
-            stroke={color}
+            stroke="currentColor"
             strokeOpacity={0.55}
             strokeDasharray="3 3"
           />
         )}
-        {(inspecting || last === 0) && (
-          <circle
-            cx={x(index)}
-            cy={y(current.value)}
-            r={4.5}
-            fill={color}
-            stroke="var(--color-card)"
-            strokeWidth={2}
+        {stacked ? (
+          <StackedBars
+            series={series}
+            count={labels.length}
+            width={Math.min(48, bandWidth * 0.72)}
+            x={x}
+            y={y}
           />
+        ) : (
+          series.map((item) => (
+            <SeriesLine
+              key={item.label}
+              series={item}
+              x={x}
+              y={y}
+              last={last}
+              selected={inspecting ? index : null}
+              areaFill={'data' in props ? `url(#${gradient})` : undefined}
+            />
+          ))
         )}
       </svg>
       {last > 0 && (
@@ -188,7 +332,7 @@ export default function DashboardTrendChart({
           step={1}
           value={index}
           aria-label={`${ariaLabel}时间点`}
-          aria-valuetext={current.title}
+          aria-valuetext={currentTitle}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onChange={(event) => setSelected(event.currentTarget.valueAsNumber)}
@@ -197,10 +341,34 @@ export default function DashboardTrendChart({
       {(inspecting || last === 0) && (
         <div
           aria-hidden
-          className="pointer-events-none absolute top-1 max-w-[90%] rounded-md border bg-popover px-2.5 py-1.5 text-xs tabular-nums text-popover-foreground shadow-sm"
-          style={x(index) < width / 2 ? { right: 8 } : { left }}
+          className="pointer-events-none absolute top-1 max-w-[calc(100%_-_1rem)] rounded-md border bg-popover px-2.5 py-1.5 text-xs tabular-nums text-popover-foreground shadow-sm [overflow-wrap:anywhere]"
+          style={x(index) < width / 2 ? { right: 8 } : { left: 8 }}
         >
-          {current.title}
+          {'series' in props ? (
+            <>
+              <p className="mb-1 font-medium">{labels[index]}</p>
+              {readings.map(({ label, color, text }) => (
+                <div key={label} className="flex items-center justify-between gap-3 py-0.5">
+                  <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <span
+                      className="size-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: color }}
+                    />
+                    {label}
+                  </span>
+                  <span>{text}</span>
+                </div>
+              ))}
+              {stacked && (
+                <div className="mt-1 flex justify-between gap-3 border-t pt-1 font-medium">
+                  <span>{totalLabel}</span>
+                  <span>{totalText}</span>
+                </div>
+              )}
+            </>
+          ) : (
+            currentTitle
+          )}
         </div>
       )}
     </div>

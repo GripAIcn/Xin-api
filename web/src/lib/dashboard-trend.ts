@@ -1,6 +1,15 @@
-import type { DashboardStats, DashboardTrendPoint } from '@/types/api'
+import type { DashboardOverview, DashboardStats, DashboardTrendPoint } from '@/types/api'
 
-export type UsageMetric = 'request_count' | 'total_tokens' | 'total_cost'
+// input_tokens includes both cache reads and cache writes.
+export function ordinaryInput(usage: DashboardOverview | DashboardTrendPoint) {
+  const { input_tokens, cached_input_tokens, cache_creation_tokens } = usage
+  if (cached_input_tokens == null || cache_creation_tokens == null) return null
+  return input_tokens - cached_input_tokens - cache_creation_tokens
+}
+
+export function cacheHitRate(input: number, reads: number | null | undefined) {
+  return input > 0 && reads != null ? reads / input : null
+}
 
 // The API returns only occupied buckets, aligned to Unix hours or days.
 // Include idle intervals so equal horizontal distances represent equal time.
@@ -28,6 +37,12 @@ export function dashboardBuckets(stats: DashboardStats | null) {
     return {
       label: timeFormat.format(bucket * step),
       request_count: point?.request_count ?? 0,
+      input_tokens: point?.input_tokens ?? 0,
+      output_tokens: point?.output_tokens ?? 0,
+      ordinary_input_tokens: point ? ordinaryInput(point) : 0,
+      cached_input_tokens: point ? (point.cached_input_tokens ?? null) : 0,
+      cache_creation_tokens: point ? (point.cache_creation_tokens ?? null) : 0,
+      cache_hit_rate: point ? cacheHitRate(point.input_tokens, point.cached_input_tokens) : null,
       total_tokens: point?.total_tokens ?? 0,
       total_cost: point?.total_cost ?? 0,
     }
