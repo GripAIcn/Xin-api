@@ -2,9 +2,10 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 
-import BillingUsageBreakdown from '@/components/BillingUsageBreakdown'
+import BillingUsageBreakdown, { BillingUnitPrices } from '@/components/BillingUsageBreakdown'
 import PageHeader from '@/components/PageHeader'
 import { DotBadge } from '@/components/StatusBadge'
+import { TokenUsageDetails, TokenUsageSummary } from '@/components/TokenUsage'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import {
@@ -55,6 +56,7 @@ const LOG_TYPE_LABEL: Record<string, string> = Object.fromEntries(
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 
 const logTypeLabel = (type: string): string => LOG_TYPE_LABEL[type] ?? type
+const showsRequestUsage = (type: LogType) => type === 'consumption' || type === 'error'
 
 // 空串转 undefined，非空转数字（非法值同样置空）
 const toOptionalNumber = (value: string): number | undefined => {
@@ -118,7 +120,7 @@ function InfoItem({ label, value }: { label: string; value: ReactNode }) {
 }
 
 /** 日志详情内容（含计价表明细） */
-function LogDetailContent({
+export function LogDetailContent({
   detail,
   isAdmin,
 }: {
@@ -179,14 +181,12 @@ function LogDetailContent({
         </InfoGrid>
       </Section>
 
-      {detail.log_type === 'consumption' && (
-        <Section title="上游模式与写入用量">
+      {showsRequestUsage(detail.log_type) && (
+        <Section title="请求用量（Token）">
+          <TokenUsageDetails usage={detail} showWriteDurations />
           <InfoGrid>
             <InfoItem label="请求模式" value={dash(detail.requested_mode)} />
             <InfoItem label="上游回报模式" value={dash(detail.reported_mode)} />
-            <InfoItem label="短时写入 tokens" value={dash(detail.cache_write_short_tokens)} />
-            <InfoItem label="长时写入 tokens" value={dash(detail.cache_write_long_tokens)} />
-            <InfoItem label="时长未分类 tokens" value={dash(detail.cache_write_unclassified_tokens)} />
           </InfoGrid>
         </Section>
       )}
@@ -194,62 +194,13 @@ function LogDetailContent({
       <Section title="计价表明细">
         {billing ? (
           <div className="space-y-4">
-            <div>
-              <p className="mb-2 text-xs font-medium text-muted-foreground">
-                单价
-              </p>
-              <InfoGrid>
-                <InfoItem
-                  label="输入单价"
-                  value={dash(billing.input_price_exact ?? billing.price.input_price)}
-                />
-                <InfoItem
-                  label="输出单价"
-                  value={dash(billing.output_price_exact ?? billing.price.output_price)}
-                />
-                <InfoItem
-                  label="缓存输入单价"
-                  value={dash(billing.cached_input_price_exact ?? billing.price.cached_input_price)}
-                />
-                <InfoItem
-                  label="缓存创建单价"
-                  value={dash(billing.price.cache_creation_price)}
-                />
-                <InfoItem label="倍率" value={dash(billing.price.ratio)} />
-                <InfoItem label="币种" value={dash(billing.price.currency)} />
-              </InfoGrid>
-            </div>
+            <BillingUnitPrices bill={billing} price={billing.price} />
 
             <div>
               <p className="mb-2 text-xs font-medium text-muted-foreground">
-                Tokens
+                计费用量（Token）
               </p>
-              <InfoGrid>
-                <InfoItem
-                  label="输入 tokens"
-                  value={dash(billing.input_tokens)}
-                />
-                <InfoItem
-                  label="输出 tokens"
-                  value={dash(billing.output_tokens)}
-                />
-                <InfoItem
-                  label="总计 tokens"
-                  value={dash(billing.total_tokens)}
-                />
-                <InfoItem
-                  label="缓存输入 tokens"
-                  value={dash(billing.cached_input_tokens)}
-                />
-                <InfoItem
-                  label="缓存创建 tokens"
-                  value={dash(billing.cache_creation_tokens)}
-                />
-                <InfoItem
-                  label="推理 tokens"
-                  value={dash(detail.reasoning_tokens)}
-                />
-              </InfoGrid>
+              <TokenUsageDetails usage={billing} />
             </div>
 
             <div>
@@ -258,7 +209,7 @@ function LogDetailContent({
               </p>
               <InfoGrid>
                 <InfoItem
-                  label="输入成本"
+                  label="输入成本（含缓存）"
                   value={`${billing.input_cost} ${currency}`}
                 />
                 <InfoItem
@@ -266,11 +217,11 @@ function LogDetailContent({
                   value={`${billing.output_cost} ${currency}`}
                 />
                 <InfoItem
-                  label="缓存输入成本"
+                  label="其中缓存读取成本"
                   value={`${billing.cached_input_cost} ${currency}`}
                 />
                 <InfoItem
-                  label="缓存创建成本"
+                  label="其中缓存写入总成本"
                   value={`${billing.cache_creation_cost} ${currency}`}
                 />
                 <InfoItem
@@ -713,9 +664,8 @@ export default function LogsView() {
                         {row.status === 'success' ? '成功' : '失败'}
                       </DotBadge>
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {row.input_tokens} / {row.output_tokens} /{' '}
-                      {row.total_tokens}
+                    <TableCell>
+                      {showsRequestUsage(row.log_type) ? <TokenUsageSummary usage={row} /> : '—'}
                     </TableCell>
                     <TableCell>
                       {row.latency_ms != null ? formatTime(row.latency_ms) : '-'}

@@ -3,10 +3,11 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, RotateCcw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 
-import BillingUsageBreakdown from '@/components/BillingUsageBreakdown'
+import BillingUsageBreakdown, { BillingUnitPrices } from '@/components/BillingUsageBreakdown'
 import BillingReviewDialog from '@/components/BillingReviewDialog'
 import PageHeader from '@/components/PageHeader'
 import { DotBadge } from '@/components/StatusBadge'
+import { TokenUsageDetails, TokenUsageSummary } from '@/components/TokenUsage'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import {
@@ -150,12 +151,8 @@ function BalanceChange({ row }: { row: BillingLogItem }) {
 }
 
 /** 账单详情内容（纯展示，直接用列表行数据渲染） */
-function BillingDetailContent({ row, isAdmin }: { row: BillingLogItem; isAdmin: boolean }) {
+export function BillingDetailContent({ row, isAdmin }: { row: BillingLogItem; isAdmin: boolean }) {
   const isConsumption = row.source === 'consumption'
-  // 单价 / 倍率 / tokens 仅消费行有值，充值 / 退款行显示 -
-  const numValue = (value: number | string): ReactNode => (isConsumption ? value : '-')
-  const costValue = (value: number): ReactNode =>
-    isConsumption ? money(value, row.currency) : '-'
 
   return (
     <div className="space-y-4">
@@ -196,70 +193,30 @@ function BillingDetailContent({ row, isAdmin }: { row: BillingLogItem; isAdmin: 
         </InfoGrid>
       </Section>
 
-      {isConsumption && <BillingUsageBreakdown bill={row} currency={row.currency} auditRequestID={isAdmin ? row.request_id : undefined} />}
-
-      <Section title="计价明细">
-        <div className="space-y-4">
-          <div>
-            <p className="mb-2 text-xs font-medium text-muted-foreground">单价</p>
-            <InfoGrid>
-              <InfoItem label="输入单价" value={numValue(row.input_price_exact ?? row.input_price)} />
-              <InfoItem label="输出单价" value={numValue(row.output_price_exact ?? row.output_price)} />
-              <InfoItem
-                label="缓存命中单价"
-                value={numValue(row.cached_input_price_exact ?? row.cached_input_price)}
-              />
-              <InfoItem
-                label="缓存创建单价"
-                value={numValue(row.cache_creation_price)}
-              />
-              <InfoItem label="倍率" value={numValue(row.ratio)} />
-            </InfoGrid>
-          </div>
-
-          <div>
-            <p className="mb-2 text-xs font-medium text-muted-foreground">成本</p>
-            <InfoGrid>
-              <InfoItem label="输入成本" value={costValue(row.input_cost)} />
-              <InfoItem label="输出成本" value={costValue(row.output_cost)} />
-              <InfoItem
-                label="缓存命中成本"
-                value={costValue(row.cached_input_cost)}
-              />
-              <InfoItem
-                label="缓存创建成本"
-                value={costValue(row.cache_creation_cost)}
-              />
-            </InfoGrid>
-          </div>
-
-          <div>
-            <p className="mb-2 text-xs font-medium text-muted-foreground">Tokens</p>
-            <InfoGrid>
-              <InfoItem
-                label="输入 tokens"
-                value={numValue(row.input_tokens)}
-              />
-              <InfoItem
-                label="输出 tokens"
-                value={numValue(row.output_tokens)}
-              />
-              <InfoItem
-                label="总计 tokens"
-                value={numValue(row.total_tokens)}
-              />
-              <InfoItem
-                label="缓存命中 tokens"
-                value={numValue(row.cached_input_tokens)}
-              />
-              <InfoItem
-                label="缓存创建 tokens"
-                value={numValue(row.cache_creation_tokens)}
-              />
-            </InfoGrid>
-          </div>
-        </div>
-      </Section>
+      {isConsumption && (
+        <>
+          <Section title="计费用量（Token）">
+            <TokenUsageDetails usage={row} />
+          </Section>
+          <BillingUsageBreakdown
+            bill={row}
+            currency={row.currency}
+            auditRequestID={isAdmin ? row.request_id : undefined}
+          />
+          <Section title="计价明细">
+            <BillingUnitPrices bill={row} price={row} />
+            <div>
+              <p className="mb-2 text-xs font-medium text-muted-foreground">成本</p>
+              <InfoGrid>
+                <InfoItem label="输入成本（含缓存）" value={money(row.input_cost, row.currency)} />
+                <InfoItem label="输出成本" value={money(row.output_cost, row.currency)} />
+                <InfoItem label="其中缓存读取成本" value={money(row.cached_input_cost, row.currency)} />
+                <InfoItem label="其中缓存写入成本" value={money(row.cache_creation_cost, row.currency)} />
+              </InfoGrid>
+            </div>
+          </Section>
+        </>
+      )}
     </div>
   )
 }
@@ -284,7 +241,7 @@ export default function BillingView() {
   const [detail, setDetail] = useState<BillingLogItem | null>(null)
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
-  const columnCount = isAdmin ? 9 : 8
+  const columnCount = isAdmin ? 10 : 9
 
   useEffect(() => {
     void fetchList({ filters: resolveRange('today') }).catch((e) => {
@@ -430,6 +387,7 @@ export default function BillingView() {
                 <TableHead className="w-[80px]">币种</TableHead>
                 <TableHead className="min-w-[200px]">余额变动</TableHead>
                 <TableHead className="min-w-[140px]">模型</TableHead>
+                <TableHead>计费 Tokens（入/出/总）</TableHead>
                 {isAdmin && <TableHead className="min-w-[120px]">用户</TableHead>}
                 <TableHead className="w-[90px]">状态</TableHead>
                 <TableHead className="w-[80px]">操作</TableHead>
@@ -477,6 +435,9 @@ export default function BillingView() {
                       <BalanceChange row={row} />
                     </TableCell>
                     <TableCell>{dash(row.model)}</TableCell>
+                    <TableCell>
+                      {row.source === 'consumption' ? <TokenUsageSummary usage={row} /> : '—'}
+                    </TableCell>
                     {isAdmin && <TableCell>{userText(row)}</TableCell>}
                     <TableCell>
                       <DotBadge tone={billingStatusTone(row)}>

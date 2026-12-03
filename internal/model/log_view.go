@@ -22,6 +22,13 @@ type LogListItem struct {
 	Currency      string    `gorm:"column:currency" json:"currency"`
 	LatencyMs     *int64    `gorm:"column:latency_ms" json:"latency_ms,omitempty"`
 	CreatedAt     time.Time `gorm:"column:created_at" json:"created_at"`
+
+	CachedInputTokens            int64  `gorm:"column:cached_input_tokens" json:"cached_input_tokens"`
+	CacheCreationTokens          int64  `gorm:"column:cache_creation_tokens" json:"cache_creation_tokens"`
+	CacheWriteShortTokens        *int64 `gorm:"column:cache_write_short_tokens" json:"cache_write_short_tokens,omitempty"`
+	CacheWriteLongTokens         *int64 `gorm:"column:cache_write_long_tokens" json:"cache_write_long_tokens,omitempty"`
+	CacheWriteUnclassifiedTokens *int64 `gorm:"column:cache_write_unclassified_tokens" json:"cache_write_unclassified_tokens,omitempty"`
+	ReasoningTokens              int64  `gorm:"column:reasoning_tokens" json:"reasoning_tokens"`
 }
 
 // PriceSnapshot 计价单价快照（billing_records 单价 + ratio + 币种）
@@ -64,38 +71,32 @@ type BillingDetail struct {
 
 // LogDetail 日志详情视图（内嵌列表视图 + 详情字段 + 计费明细）
 type LogDetail struct {
-	AwaitingReconciliation       bool    `json:"awaiting_reconciliation,omitempty"`
-	RequestedMode                *string `json:"requested_mode,omitempty"`
-	ReportedMode                 *string `json:"reported_mode,omitempty"`
-	CacheWriteShortTokens        *int64  `json:"cache_write_short_tokens,omitempty"`
-	CacheWriteLongTokens         *int64  `json:"cache_write_long_tokens,omitempty"`
-	CacheWriteUnclassifiedTokens *int64  `json:"cache_write_unclassified_tokens,omitempty"`
+	AwaitingReconciliation bool    `json:"awaiting_reconciliation,omitempty"`
+	RequestedMode          *string `json:"requested_mode,omitempty"`
+	ReportedMode           *string `json:"reported_mode,omitempty"`
 	LogListItem
-	UpstreamModel       *string        `json:"upstream_model,omitempty"`
-	Provider            *string        `json:"provider,omitempty"`
-	Protocol            *string        `json:"protocol,omitempty"`
-	StatusCode          *int           `json:"status_code,omitempty"`
-	FinishReason        *string        `json:"finish_reason,omitempty"`
-	IsStream            bool           `json:"is_stream"`
-	IsCancelled         bool           `json:"is_cancelled"`
-	CancelledBy         *string        `json:"cancelled_by,omitempty"`
-	RetryCount          int            `json:"retry_count"`
-	RetryChannels       []int64        `json:"retry_channels"`
-	UsageSource         string         `json:"usage_source"`
-	RouteStrategy       *string        `json:"route_strategy,omitempty"`
-	RouteWeight         *int           `json:"route_weight,omitempty"`
-	CachedInputTokens   int64          `json:"cached_input_tokens"`
-	CacheCreationTokens int64          `json:"cache_creation_tokens"`
-	ReasoningTokens     int64          `json:"reasoning_tokens"`
-	TTFTMs              *int64         `json:"ttft_ms,omitempty"`
-	GenerationMs        *int64         `json:"generation_ms,omitempty"`
-	ErrorStage          *string        `json:"error_stage,omitempty"`
-	ErrorType           *string        `json:"error_type,omitempty"`
-	ErrorCode           *string        `json:"error_code,omitempty"`
-	ErrorMessage        *string        `json:"error_message,omitempty"`
-	ClientIP            *string        `json:"client_ip,omitempty"`
-	GatewayNode         *string        `json:"gateway_node,omitempty"`
-	StartedAt           *time.Time     `json:"started_at,omitempty"`
-	CompletedAt         *time.Time     `json:"completed_at,omitempty"`
-	Billing             *BillingDetail `json:"billing,omitempty"`
+	UpstreamModel *string        `json:"upstream_model,omitempty"`
+	Provider      *string        `json:"provider,omitempty"`
+	Protocol      *string        `json:"protocol,omitempty"`
+	StatusCode    *int           `json:"status_code,omitempty"`
+	FinishReason  *string        `json:"finish_reason,omitempty"`
+	IsStream      bool           `json:"is_stream"`
+	IsCancelled   bool           `json:"is_cancelled"`
+	CancelledBy   *string        `json:"cancelled_by,omitempty"`
+	RetryCount    int            `json:"retry_count"`
+	RetryChannels []int64        `json:"retry_channels"`
+	UsageSource   string         `json:"usage_source"`
+	RouteStrategy *string        `json:"route_strategy,omitempty"`
+	RouteWeight   *int           `json:"route_weight,omitempty"`
+	TTFTMs        *int64         `json:"ttft_ms,omitempty"`
+	GenerationMs  *int64         `json:"generation_ms,omitempty"`
+	ErrorStage    *string        `json:"error_stage,omitempty"`
+	ErrorType     *string        `json:"error_type,omitempty"`
+	ErrorCode     *string        `json:"error_code,omitempty"`
+	ErrorMessage  *string        `json:"error_message,omitempty"`
+	ClientIP      *string        `json:"client_ip,omitempty"`
+	GatewayNode   *string        `json:"gateway_node,omitempty"`
+	StartedAt     *time.Time     `json:"started_at,omitempty"`
+	CompletedAt   *time.Time     `json:"completed_at,omitempty"`
+	Billing       *BillingDetail `json:"billing,omitempty"`
 }

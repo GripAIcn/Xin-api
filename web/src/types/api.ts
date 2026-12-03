@@ -365,6 +365,12 @@ export interface LogItem {
   input_tokens: number
   output_tokens: number
   total_tokens: number
+  cached_input_tokens: number
+  cache_creation_tokens: number
+  cache_write_short_tokens?: number
+  cache_write_long_tokens?: number
+  cache_write_unclassified_tokens?: number
+  reasoning_tokens: number
   total_cost: number
   currency: string
   latency_ms?: number
@@ -431,9 +437,6 @@ export interface LogDetail extends LogItem {
   awaiting_reconciliation?: boolean
   requested_mode?: string
   reported_mode?: string
-  cache_write_short_tokens?: number
-  cache_write_long_tokens?: number
-  cache_write_unclassified_tokens?: number
   upstream_model?: string
   provider?: string
   protocol?: string
@@ -447,9 +450,6 @@ export interface LogDetail extends LogItem {
   usage_source: string
   route_strategy?: string
   route_weight?: number
-  cached_input_tokens: number
-  cache_creation_tokens: number
-  reasoning_tokens: number
   ttft_ms?: number
   generation_ms?: number
   error_stage?: string

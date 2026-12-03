@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -274,7 +275,11 @@ func TestBillingLookupUsesRequestEvidenceAndDecimalStrings(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.logged {
-			l := model.RequestLog{RequestID: tc.id, UserID: &uid, Model: b.Model, LogType: model.LogTypeConsumption, Status: model.LogStatusSuccess, Provider: &provider, ReportedMode: tc.reported}
+			l := model.RequestLog{RequestID: tc.id, UserID: &uid, Model: b.Model, LogType: model.LogTypeConsumption, Status: model.LogStatusSuccess, Provider: &provider, ReportedMode: tc.reported,
+				InputTokens: 32, CachedInputTokens: 5, CacheCreationTokens: 20, OutputTokens: 8, ReasoningTokens: 3}
+			if tc.id != "legacy" {
+				l.CacheWriteLongTokens, l.CacheWriteUnclassifiedTokens = &knownZero, &unknown
+			}
 			if tc.id == "deepseek-auto" {
 				deepseek := "deepseek"
 				l.Provider = &deepseek
@@ -285,6 +290,17 @@ func TestBillingLookupUsesRequestEvidenceAndDecimalStrings(t *testing.T) {
 			d, err := repo.GetByID(ctx, l.ID)
 			if err != nil || d.Billing.PricingBasis != tc.want {
 				t.Fatalf("detail %s: %+v, %v", tc.id, d, err)
+			}
+			page, err := repo.List(ctx, form.LogListQuery{RequestID: tc.id}, &uid)
+			if err != nil || len(page.List) != 1 {
+				t.Fatalf("list %s: %+v, %v", tc.id, page, err)
+			}
+			for _, row := range []model.LogListItem{page.List[0], d.LogListItem} {
+				if row.TotalTokens != 40 || row.CachedInputTokens != 5 || row.CacheCreationTokens != 20 || row.ReasoningTokens != 3 ||
+					row.CacheWriteShortTokens != nil || !reflect.DeepEqual(row.CacheWriteLongTokens, l.CacheWriteLongTokens) ||
+					!reflect.DeepEqual(row.CacheWriteUnclassifiedTokens, l.CacheWriteUnclassifiedTokens) {
+					t.Fatalf("request usage %s: %+v", tc.id, row)
+				}
 			}
 		}
 		page, err := repo.ListBilling(ctx, form.BillingLogQuery{RequestID: tc.id}, &uid)

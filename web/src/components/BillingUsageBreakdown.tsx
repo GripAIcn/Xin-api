@@ -3,12 +3,48 @@ import { toast } from 'sonner'
 import { readClosure, type ClosureAudit } from '@/api/modules/reconciliations'
 import { Button } from '@/components/ui/button'
 import { formatDate } from '@/lib/format'
-import type { BillingBreakdown } from '@/types/api'
+import type { BillingBreakdown, PriceSnapshot } from '@/types/api'
 
 const resultLabels = {
   verified: '全部核实',
   partial_charge: '仅收可核实分项',
   zero_charge: '零扣款结案',
+}
+
+export function BillingUnitPrices({
+  bill,
+  price,
+}: {
+  bill: BillingBreakdown
+  price: PriceSnapshot
+}) {
+  const rates = [
+    { label: '普通输入单价', value: bill.input_price_exact ?? price.input_price },
+    { label: '输出单价', value: bill.output_price_exact ?? price.output_price },
+    { label: '缓存读取单价', value: bill.cached_input_price_exact ?? price.cached_input_price },
+  ]
+  if (
+    !bill.reconciliation_result &&
+    bill.cache_write_short_price == null &&
+    bill.cache_write_long_price == null
+  ) {
+    rates.push({ label: '缓存写入单价', value: price.cache_creation_price })
+  }
+  return (
+    <div>
+      <p className="mb-2 text-xs font-medium text-muted-foreground">
+        单价（{price.currency}/百万 Token）
+      </p>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
+        {[...rates, { label: '渠道模型倍率', value: price.ratio }].map(({ label, value }) => (
+          <div key={label} className="flex flex-col gap-0.5">
+            <dt className="text-xs text-muted-foreground">{label}</dt>
+            <dd className="break-all text-sm">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  )
 }
 
 export function ReconciliationItems({
@@ -28,7 +64,7 @@ export default function BillingUsageBreakdown({
   currency,
   auditRequestID,
 }: {
-  bill: BillingBreakdown
+  bill: BillingBreakdown & { cache_creation_tokens?: number }
   currency: string
   auditRequestID?: string
 }) {
@@ -101,6 +137,7 @@ export default function BillingUsageBreakdown({
             查看关账凭据
           </Button>
         ))}
+      {!hasDetails && (bill.cache_creation_tokens ?? 0) > 0 && <p>写入时长明细　未记录</p>}
       {hasDetails && (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs tabular-nums">

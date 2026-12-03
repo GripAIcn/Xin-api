@@ -145,6 +145,9 @@ func (r *logRepo) List(ctx context.Context, q form.LogListQuery, scopeUserID *in
 			"channels.name AS channel_name, request_logs.api_key_id AS api_key_id, request_logs.user_id AS user_id, " +
 			"users.username AS user_name, request_logs.input_tokens AS input_tokens, " +
 			"request_logs.output_tokens AS output_tokens, request_logs.total_tokens AS total_tokens, " +
+			"request_logs.cached_input_tokens, request_logs.cache_creation_tokens, " +
+			"request_logs.cache_write_short_tokens, request_logs.cache_write_long_tokens, " +
+			"request_logs.cache_write_unclassified_tokens, request_logs.reasoning_tokens, " +
 			"request_logs.total_cost AS total_cost, request_logs.currency AS currency, " +
 			"request_logs.latency_ms AS latency_ms, request_logs.created_at AS created_at").
 		Order("request_logs.created_at DESC").
@@ -324,8 +327,6 @@ func (r *logRepo) getLogDetail(ctx context.Context, id int64) (*model.LogDetail,
 
 	detail := &model.LogDetail{
 		RequestedMode: log.RequestedMode, ReportedMode: log.ReportedMode,
-		CacheWriteShortTokens: log.CacheWriteShortTokens, CacheWriteLongTokens: log.CacheWriteLongTokens,
-		CacheWriteUnclassifiedTokens: log.CacheWriteUnclassifiedTokens,
 		LogListItem: model.LogListItem{
 			ID:            log.ID,
 			RequestID:     log.RequestID,
@@ -343,33 +344,37 @@ func (r *logRepo) getLogDetail(ctx context.Context, id int64) (*model.LogDetail,
 			Currency:      log.Currency,
 			LatencyMs:     log.LatencyMs,
 			CreatedAt:     log.CreatedAt,
+
+			CachedInputTokens:            log.CachedInputTokens,
+			CacheCreationTokens:          log.CacheCreationTokens,
+			CacheWriteShortTokens:        log.CacheWriteShortTokens,
+			CacheWriteLongTokens:         log.CacheWriteLongTokens,
+			CacheWriteUnclassifiedTokens: log.CacheWriteUnclassifiedTokens,
+			ReasoningTokens:              log.ReasoningTokens,
 		},
-		UpstreamModel:       log.UpstreamModel,
-		Provider:            log.Provider,
-		Protocol:            log.Protocol,
-		StatusCode:          log.StatusCode,
-		FinishReason:        log.FinishReason,
-		IsStream:            log.IsStream,
-		IsCancelled:         log.IsCancelled,
-		CancelledBy:         log.CancelledBy,
-		RetryCount:          log.RetryCount,
-		RetryChannels:       []int64(log.RetryChannels),
-		UsageSource:         log.UsageSource,
-		RouteStrategy:       log.RouteStrategy,
-		RouteWeight:         log.RouteWeight,
-		CachedInputTokens:   log.CachedInputTokens,
-		CacheCreationTokens: log.CacheCreationTokens,
-		ReasoningTokens:     log.ReasoningTokens,
-		TTFTMs:              log.TTFTMs,
-		GenerationMs:        log.GenerationMs,
-		ErrorStage:          log.ErrorStage,
-		ErrorType:           log.ErrorType,
-		ErrorCode:           log.ErrorCode,
-		ErrorMessage:        log.ErrorMessage,
-		ClientIP:            log.ClientIP,
-		GatewayNode:         log.GatewayNode,
-		StartedAt:           log.StartedAt,
-		CompletedAt:         log.CompletedAt,
+		UpstreamModel: log.UpstreamModel,
+		Provider:      log.Provider,
+		Protocol:      log.Protocol,
+		StatusCode:    log.StatusCode,
+		FinishReason:  log.FinishReason,
+		IsStream:      log.IsStream,
+		IsCancelled:   log.IsCancelled,
+		CancelledBy:   log.CancelledBy,
+		RetryCount:    log.RetryCount,
+		RetryChannels: []int64(log.RetryChannels),
+		UsageSource:   log.UsageSource,
+		RouteStrategy: log.RouteStrategy,
+		RouteWeight:   log.RouteWeight,
+		TTFTMs:        log.TTFTMs,
+		GenerationMs:  log.GenerationMs,
+		ErrorStage:    log.ErrorStage,
+		ErrorType:     log.ErrorType,
+		ErrorCode:     log.ErrorCode,
+		ErrorMessage:  log.ErrorMessage,
+		ClientIP:      log.ClientIP,
+		GatewayNode:   log.GatewayNode,
+		StartedAt:     log.StartedAt,
+		CompletedAt:   log.CompletedAt,
 	}
 
 	// 补全渠道名 / 用户名（缺失保持 nil）

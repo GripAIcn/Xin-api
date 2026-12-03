@@ -1,7 +1,11 @@
-import type { DashboardOverview, DashboardStats, DashboardTrendPoint } from '@/types/api'
+import type { DashboardStats, DashboardTrendPoint } from '@/types/api'
 
 // input_tokens includes both cache reads and cache writes.
-export function ordinaryInput(usage: DashboardOverview | DashboardTrendPoint) {
+export function ordinaryInput(usage: {
+  input_tokens: number
+  cached_input_tokens?: number | null
+  cache_creation_tokens?: number | null
+}) {
   const { input_tokens, cached_input_tokens, cache_creation_tokens } = usage
   if (cached_input_tokens == null || cache_creation_tokens == null) return null
   return input_tokens - cached_input_tokens - cache_creation_tokens
