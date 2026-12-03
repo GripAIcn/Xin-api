@@ -22,12 +22,14 @@
 
 Xin API 是一个高性能的大语言模型（LLM）网关服务，无缝兼容 OpenAI、Anthropic Claude、DeepSeek、Gemini 等主流大模型，提供统一 API 接入、渠道路由、计费结算与可观测能力。
 
+[界面预览](#-界面预览) · [快速开始](#-快速开始)
+
 ### 核心特性
 
 - **🎯 统一 API 接入**: 数据面同时提供 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`（Anthropic Messages 兼容）、`/v1beta/models/{model}:generateContent` 四种入站协议端点，统一路由到上游供应商
 - **🔀 智能分发**: 按「优先级 + 同级加权轮询」选路，失败自动重试并排除已失败渠道
 - **🛡️ 熔断保护**: 基于 Redis 的分布式被动熔断，连续失败达到阈值后自动隔离渠道，并按恢复间隔探测恢复
-- **⚡ 限流能力（预留）**: 已实现基于 Redis 的令牌桶限流中间件，当前版本尚未挂载到数据面，`rpm_limit` / `tpm_limit` 暂未生效
+- **⚡ 登录限流**　登录接口按客户端 IP 使用 Redis 令牌桶限流。数据面的 `rpm_limit` / `tpm_limit` 仍为预留配置。
 - **👥 统一渠道管理**: 集中管理上游供应商渠道，配置权重、优先级与状态，并支持渠道级「模型管理」（增删改、启用/禁用、从上游拉取模型）
 - **🗂️ 模型管理**: 以逻辑模型名为维度聚合展示各渠道的可用模型，支持跨渠道批量新增、编辑与启用/禁用
 - **🔁 模型名映射**: 按「渠道 × 对外模型名」登记上游真实模型名，转发时自动改写为上游名、响应回写对外名
@@ -62,11 +64,8 @@ Xin API 是一个高性能的大语言模型（LLM）网关服务，无缝兼容
 
 ### 环境要求
 
-- Go 1.25+
-- Node.js 22+（前端 `engines` 要求 `^20.19.0 || >=22.12.0`）
-- PostgreSQL 16+
-- Redis 7+
-- Docker & Docker Compose（推荐）
+- **Docker Compose 部署**需要 Docker 和 Docker Compose，镜像构建阶段会安装 Go 和 Node.js。
+- **本地开发**使用 Go 1.25+、Node.js 20.19+（20.x）或 22.12+，以及 PostgreSQL 16 和 Redis 7。
 
 ### Docker Compose 一键部署（推荐）
 
@@ -77,56 +76,47 @@ cd Xin-api
 
 # 2. 配置环境变量（Compose 读取 build/.env）
 cp .env.example build/.env
-# 编辑 build/.env 修改数据库密码、Redis 密码、JWT 密钥等
+# 编辑 build/.env，设置 PostgreSQL 和 Redis 密码，并将 openssl rand -base64 48 的输出填入 JWT_SECRET
 
 # 3. 构建并启动服务
 cd build
 docker compose up -d --build
 
 # 4. 访问服务
-# Web 管理后台: http://localhost
+# 管理后台登录: http://localhost/login
 # API 地址: http://localhost/v1
 ```
 
-首次启动时后端会自动创建数据库、执行 GORM `AutoMigrate` 建表，并创建默认管理员账号 `admin / 12345678`，登录后请立即修改密码。
+首次启动会自动建库、建表并创建管理员 `admin`。可用 `ADMIN_INIT_PASSWORD` 指定初始密码。留空时，网关会生成随机密码并写入首次启动日志，在 `build/` 下运行 `docker compose logs app` 即可查看。首次登录后须修改密码。
 
 ### 本地开发部署
 
 #### 1. 启动依赖服务
 
 ```bash
-# 启动 PostgreSQL 和 Redis
-docker run -d --name xin-postgres \
-  -e POSTGRES_PASSWORD=123456 \
-  -p 5432:5432 \
-  postgres:16-alpine
-
-docker run -d --name xin-redis \
-  -e REDIS_PASSWORD=123456 \
-  -p 6379:6379 \
-  redis:7-alpine
+# 在仓库根目录配置本地服务
+cp .env.example .env
+# 将 openssl rand -base64 48 的输出填入 .env 的 JWT_SECRET
+docker compose --env-file .env -f build/docker-compose.yml up -d --wait postgres redis
 ```
 
 #### 2. 启动后端服务
 
 ```bash
-# 配置环境变量（需与上面启动的 PostgreSQL / Redis 密码一致）
-cp .env.example .env
-
-# 安装依赖并运行
+# 在仓库根目录运行，后端会读取上一步的 .env
 go mod download
-go run ./cmd/xin_api/main.go
+go run ./cmd/xin_api
 ```
 
 #### 3. 启动前端开发服务
 
 ```bash
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
-前端开发服务器默认运行在 `http://localhost:5173`，开发模式已允许跨域访问后端。
+打开 `http://localhost:5173/login` 登录。Vite 会将 `/v1` 开头的请求转发到 `http://localhost:8080`。如果使用随机管理员密码，可在后端终端的首次启动日志中查看。
 
 ---
 
@@ -139,7 +129,6 @@ npm run dev
 | `PROXY_PORT` | `8080` | 后端服务端口 |
 | `GATEWAY_NODE` | 主机名 | 网关实例标识，落库 `request_logs.gateway_node` |
 | `GIN_MODE` | `release`（`.env.example`） | Gin 运行模式（debug/release） |
-| `LOG_LEVEL` | `info` | 预留，当前代码未读取 |
 | `POSTGRES_HOST` | `127.0.0.1` | PostgreSQL 主机 |
 | `POSTGRES_USER` | `root` | PostgreSQL 用户名 |
 | `POSTGRES_PASSWORD` | 空 | PostgreSQL 密码（Compose 默认 `123456`） |
@@ -150,8 +139,9 @@ npm run dev
 | `REDIS_PASSWORD` | 空 | Redis 密码（Compose 默认 `123456`） |
 | `REDIS_DB` | `0` | Redis 数据库编号 |
 | `REDIS_POOL_SIZE` | `20` | Redis 连接池大小 |
-| `JWT_SECRET` | `xin-api-default-secret-key-2026` | JWT 签名密钥（生产务必更换） |
+| `JWT_SECRET` | 必填 | JWT 签名密钥，建议至少 32 个随机字符 |
 | `JWT_EXPIRE` | `24h` | JWT 过期时间 |
+| `ADMIN_INIT_PASSWORD` | 随机生成 | 仅用于首次创建管理员，留空时在启动日志中输出初始密码 |
 | `CB_FAILURE_THRESHOLD` | `5` | 熔断连续失败阈值 |
 | `CB_RECOVERY_INTERVAL` | `60s` | 熔断恢复探测间隔 |
 | `CACHE_CHANNEL_EXPIRE` | `300s` | 渠道缓存过期时间 |
@@ -166,8 +156,6 @@ npm run dev
 | `BILLING_STATEMENT_PERIODS` | `[]` | 账库与渠道的实际对账区间。期末部分或零扣款需匹配已结束的完整账期。配置示例见 [.env.example](.env.example)。 |
 | `NGINX_HTTP_PORT` | `80` | Nginx HTTP 端口（仅 Compose 使用） |
 | `NGINX_HTTPS_PORT` | `443` | Nginx HTTPS 端口（仅 Compose 使用） |
-| `DEFAULT_RPM` | `60` | 预留，当前未生效 |
-| `DEFAULT_TPM` | `100000` | 预留，当前未生效 |
 
 ---
 
@@ -182,21 +170,29 @@ npm run dev
 
 ## 📸 界面预览
 
+以下截图取自当前 Web 界面，仪表盘和请求日志使用演示数据。
+
 ### 官网首页
 
-![官网首页](screenshot/landing.png)
+![Xin API 首页展示登录入口和调用 /v1/chat/completions 的 curl 示例](screenshot/landing.png)
 
 ### 控制台仪表盘
 
-![仪表盘](screenshot/dashboard.png)
+![仪表盘按普通输入、缓存读取、缓存写入和输出展示 Token 用量趋势，右侧显示缓存命中率](screenshot/dashboard.png)
+
+### 请求日志详情
+
+在「使用日志」中打开一条请求的「详情」，可以核对上游报告的 Token 用量和本次计费。
+
+![请求详情按普通输入、缓存读取和缓存写入列出 Token 用量，并显示短时和长时缓存写入各自的单价与小计](screenshot/detail.png)
 
 ### 管理后台功能
 
 - **📊 仪表盘**: 请求量 / 成功率 / Token 用量 / 费用 / 平均首字时间总览（支持今日、近 7 天、近 30 天切换），提供按普通输入、缓存读取、缓存写入和输出拆分的 Token 堆叠柱状图，显示缓存读取占总输入的命中率，以及请求量、费用趋势和模型、渠道、错误排行
 - **模型列表**：搜索可用模型，复制调用所需的模型 ID，查看免费模型、计费倍率及多档倍率明细。
 - **🔑 API Key 管理**: 分发、查看和吊销当前用户的 API Key
-- **📋 请求日志**: 按时间、用户、模型、渠道、状态、日志类型等维度筛选，查看单条请求的计费明细
-- **🧾 账单日志**: 消费 / 充值 / 退款合并视图，支持分页与多维过滤
+- **📋 请求日志**可按时间、类型、用户、模型、渠道和状态筛选。展开单条请求，可查看普通输入、缓存读取、缓存写入、输出及上游返回的推理 Token 用量。
+- **🧾 账单日志**汇总消费、充值和退款。消费明细列出计费用量、有效单价和实扣金额，管理员可在「异常对账」登记凭据、预览并确认关账。
 - **👤 账户与余额**: 查看个人资料与余额，修改邮箱/手机号与登录密码
 - **👥 用户管理**（管理员）: 创建账号、启用/禁用、重置密码、为用户充值
 - **🔌 渠道管理**（管理员）: 配置上游大模型渠道、优先级与权重、一键测试渠道连通性，并支持渠道级模型管理（增删改、启用/禁用、从上游拉取模型）
@@ -233,6 +229,7 @@ cd build
 
 # 准备环境变量（首次部署）
 cp ../.env.example .env
+# 编辑 .env，设置 JWT_SECRET、POSTGRES_PASSWORD 和 REDIS_PASSWORD
 
 # 构建并启动所有服务
 docker compose up -d --build
@@ -250,7 +247,7 @@ docker compose down
 ### 服务架构
 
 ```
-用户请求 → Nginx (80/443)
+用户请求 → Nginx (HTTP 80)
     ├── /v1/*      → 后端 API 服务 (app:8080)
     ├── /v1beta/*  → Gemini 兼容接口 (app:8080)
     └── /*         → 前端静态文件 (app:8080，由后端统一提供)
@@ -262,7 +259,7 @@ docker compose down
 
 | 服务 | 容器端口 | 主机端口 | 说明 |
 |------|---------|---------|------|
-| Nginx | 80/443 | 80/443 | Web 入口（统一） |
+| Nginx | 80/443 | 80/443 | 默认使用 HTTP。启用 443 需在 Nginx 配置 TLS 监听和证书 |
 | Xin-api | 8080 | - | 后端 + 前端静态文件（仅内部） |
 | PostgreSQL | 5432 | 127.0.0.1:5432 | 数据库（仅本机可访问） |
 | Redis | 6379 | 127.0.0.1:6379 | 缓存服务（仅本机可访问） |

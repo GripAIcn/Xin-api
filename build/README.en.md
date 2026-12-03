@@ -70,7 +70,7 @@ docker compose ps          # all four services should report healthy
 curl http://localhost/     # returns the landing page HTML
 ```
 
-Open `http://localhost` for the web console. The default administrator is `admin / 12345678` — **change it immediately after the first login**.
+Sign in at `http://localhost/login` as `admin`. Set `ADMIN_INIT_PASSWORD` before the first startup to choose the initial password. If you leave it empty, run `docker compose logs app` and find the generated password in the first startup log. The console requires a password change on first login.
 
 ### 5. Stop
 
@@ -126,7 +126,8 @@ See [.env.example](../.env.example) for the full list. Common entries:
 | `GATEWAY_NODE` | empty (hostname) | Written to `request_logs.gateway_node` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `root` / `123456` / `gateway` | Applied by the postgres image on first init |
 | `REDIS_PASSWORD` / `REDIS_DB` | `123456` / `0` | Redis credentials and database index |
-| `JWT_SECRET` / `JWT_EXPIRE` | built-in default / `24h` | Admin API signing key and lifetime |
+| `JWT_SECRET` / `JWT_EXPIRE` | Required / `24h` | Admin API signing key and lifetime |
+| `ADMIN_INIT_PASSWORD` | Generated | Password used when creating the admin account |
 | `CB_FAILURE_THRESHOLD` / `CB_RECOVERY_INTERVAL` | `5` / `60s` | Circuit breaker threshold and probe interval |
 | `CACHE_CHANNEL_EXPIRE` | `300s` | Channel cache pool TTL |
 | `PROXY_REQUEST_TIMEOUT` | `120s` | Upstream first-byte (response header) timeout / non-streaming body read limit |

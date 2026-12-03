@@ -22,17 +22,20 @@
 
 Xin API is a high-performance Large Language Model (LLM) gateway service that seamlessly integrates with mainstream models like OpenAI, Anthropic Claude, DeepSeek, Gemini, and more — providing unified API access, channel routing, billing, and observability.
 
+[Screenshots](#-screenshots) · [Quick Start](#-quick-start)
+
 ### Core Features
 
 - **🎯 Unified API Gateway**: Expose `/v1/chat/completions`, `/v1/responses`, `/v1/messages` (Anthropic Messages compatible), and `/v1beta/models/{model}:generateContent` as inbound endpoints, standardizing different LLM APIs behind a unified gateway
 - **🔀 Smart Distribution**: Route by priority plus weighted round-robin within the same priority; retry automatically and exclude failed channels
 - **🛡️ Circuit Breaker**: Redis-backed distributed passive circuit breaker that isolates a channel after consecutive failures and probes for recovery at a configurable interval
-- **⚡ Rate Limiting (Reserved)**: A Redis token-bucket limiter middleware is implemented but not yet mounted on the data plane; `rpm_limit` / `tpm_limit` are currently inactive
+- **⚡ Login rate limiting** uses a Redis token bucket per client IP. The data-plane `rpm_limit` and `tpm_limit` settings are reserved.
 - **👥 Unified Channel Management**: Manage upstream provider channels with weights, priorities, and status, including per-channel model management (create/update/delete, enable/disable, fetch models from upstream)
 - **🗂️ Model Management**: Aggregate available models across channels by logical model name, with cross-channel bulk create, edit, and enable/disable
 - **🔁 Model Name Mapping**: Register the upstream model name per "channel × external model name"; rewrite the outgoing request to the upstream name and restore the external name in responses
-- **🧩 Multi-Protocol Adaptation**: Accept OpenAI Chat, OpenAI Responses, Anthropic Messages, and native Gemini inbound protocols; adapt outbound requests per channel provider (OpenAI / DeepSeek / Anthropic / Gemini)
-- **💰 Billing & Settlement**: Price plans support USD / CNY pricing, settle in CNY using the configured exchange rate, and record balance changes with exchange-rate snapshots
+- **🧩 Protocol adapters** support OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini. The `openai_responses` channel provider forwards native Responses requests, including streaming and client-side function calls.
+- **💰 Billing and settlement** use price plans that can be shared across channel models. Total input selects the context tier. The gateway applies the service-mode multiplier and prices ordinary input, output, cache reads, and short- and long-duration cache writes separately. When the provider reports only a cache-write total, the short-duration rate applies. Each charge records the effective rates, channel-model multiplier, exchange rate, and amount settled in CNY.
+- **🧾 Billing reconciliation** lets administrators record provider statement details, preview charges, and settle verified usage at the rates captured for the request. Once the statement period ends, administrators can close a case with a partial or zero charge. The request ID links the decision to the corresponding request and billing records within the ledger.
 - **🔑 API Key Management**: Flexible API key distribution and revocation
 - **🧪 Channel Health Check**: One-click manual channel testing, supporting single/batch testing of multi-model connectivity
 - **📋 Full-Link Logging**: Request logs, billing logs, and audit logs, with optional request/response payload persistence (disabled by default)
@@ -61,11 +64,8 @@ Xin API is a high-performance Large Language Model (LLM) gateway service that se
 
 ### Prerequisites
 
-- Go 1.25+
-- Node.js 22+ (frontend `engines`: `^20.19.0 || >=22.12.0`)
-- PostgreSQL 16+
-- Redis 7+
-- Docker & Docker Compose (recommended)
+- **Docker Compose deployment** requires Docker and Docker Compose. The image build provides Go and Node.js.
+- **Local development** uses Go 1.25+, Node.js 20.19+ on the 20.x line or 22.12+, PostgreSQL 16, and Redis 7.
 
 ### Docker Compose One-Click Deployment (Recommended)
 
@@ -76,56 +76,47 @@ cd Xin-api
 
 # 2. Configure environment variables (Compose reads build/.env)
 cp .env.example build/.env
-# Edit build/.env to set database password, Redis password, JWT secret, etc.
+# Set the PostgreSQL and Redis passwords in build/.env and use the output of openssl rand -base64 48 for JWT_SECRET
 
 # 3. Build and start services
 cd build
 docker compose up -d --build
 
 # 4. Access the services
-# Web Dashboard: http://localhost
+# Console login: http://localhost/login
 # API Endpoint:  http://localhost/v1
 ```
 
-On first startup the backend automatically creates the database, runs GORM `AutoMigrate`, and creates the default administrator account `admin / 12345678`. Change the password immediately after signing in.
+On first startup the gateway creates the database, tables, and `admin` account. Set `ADMIN_INIT_PASSWORD` to choose the initial password, or leave it empty to generate one. To find the generated password, run `docker compose logs app` from `build/` and check the first startup log. The console requires a password change on first login.
 
 ### Local Development Setup
 
 #### 1. Start Dependencies
 
 ```bash
-# Start PostgreSQL and Redis
-docker run -d --name xin-postgres \
-  -e POSTGRES_PASSWORD=123456 \
-  -p 5432:5432 \
-  postgres:16-alpine
-
-docker run -d --name xin-redis \
-  -e REDIS_PASSWORD=123456 \
-  -p 6379:6379 \
-  redis:7-alpine
+# Configure local services from the repository root
+cp .env.example .env
+# Set JWT_SECRET in .env to the output of openssl rand -base64 48
+docker compose --env-file .env -f build/docker-compose.yml up -d --wait postgres redis
 ```
 
 #### 2. Start Backend
 
 ```bash
-# Configure environment (must match the PostgreSQL / Redis credentials above)
-cp .env.example .env
-
-# Install dependencies and run
+# Run from the repository root so the backend can load the same .env
 go mod download
-go run ./cmd/xin_api/main.go
+go run ./cmd/xin_api
 ```
 
 #### 3. Start Frontend Dev Server
 
 ```bash
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
-The frontend dev server runs on `http://localhost:5173` by default; CORS to the backend is preconfigured for development.
+Sign in at `http://localhost:5173/login`. Vite forwards requests starting with `/v1` to `http://localhost:8080`. If you used a generated admin password, check the first startup log in the backend terminal.
 
 ---
 
@@ -138,7 +129,6 @@ The frontend dev server runs on `http://localhost:5173` by default; CORS to the 
 | `PROXY_PORT` | `8080` | Backend service port |
 | `GATEWAY_NODE` | Hostname | Gateway instance identifier, stored in `request_logs.gateway_node` |
 | `GIN_MODE` | `release` (`.env.example`) | Gin run mode (debug/release) |
-| `LOG_LEVEL` | `info` | Reserved; not read by the current code |
 | `POSTGRES_HOST` | `127.0.0.1` | PostgreSQL host |
 | `POSTGRES_USER` | `root` | PostgreSQL username |
 | `POSTGRES_PASSWORD` | empty | PostgreSQL password (Compose default `123456`) |
@@ -149,11 +139,13 @@ The frontend dev server runs on `http://localhost:5173` by default; CORS to the 
 | `REDIS_PASSWORD` | empty | Redis password (Compose default `123456`) |
 | `REDIS_DB` | `0` | Redis database number |
 | `REDIS_POOL_SIZE` | `20` | Redis connection pool size |
-| `JWT_SECRET` | `xin-api-default-secret-key-2026` | JWT signing secret (must change in production) |
+| `JWT_SECRET` | Required | JWT signing secret. Use at least 32 random characters. |
 | `JWT_EXPIRE` | `24h` | JWT expiration time |
+| `ADMIN_INIT_PASSWORD` | Generated | Password used when creating the admin account. When empty, the gateway logs the generated password on first startup. |
 | `CB_FAILURE_THRESHOLD` | `5` | Consecutive failure threshold for the circuit breaker |
 | `CB_RECOVERY_INTERVAL` | `60s` | Circuit breaker recovery probe interval |
 | `CACHE_CHANNEL_EXPIRE` | `300s` | Channel cache expiration time |
+| `ENABLE_TIERED_PRICING_MIGRATION` | `false` | On existing ledgers, set to `true` and restart after all old instances have stopped to enable tiered pricing and high-precision rates. New ledgers enable them automatically. |
 | `LOG_REQUEST_BODY` | `false` | Persist request bodies to `request_payloads` |
 | `LOG_RESPONSE_BODY` | `false` | Persist response bodies (streaming responses capped at 1 MiB) |
 | `PROXY_REQUEST_TIMEOUT` | `120s` | Upstream first-byte (response header) timeout / non-streaming body read limit |
@@ -161,10 +153,9 @@ The frontend dev server runs on `http://localhost:5173` by default; CORS to the 
 | `PROXY_STREAM_KEEPALIVE_INTERVAL` | `15s` | Downstream SSE idle keepalive interval (`0` disables) |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `300s` | Upstream stream idle limit; stream is ended on timeout (`0` disables) |
 | `USD_CNY_RATE` | `7.2` | Initial USD→CNY settlement rate (written to `exchange_rates` only once) |
+| `BILLING_STATEMENT_PERIODS` | `[]` | Provider statement periods by ledger and channel. A partial or zero-charge closure requires a matching completed period. See the [environment example](.env.example). |
 | `NGINX_HTTP_PORT` | `80` | Nginx HTTP port (Docker Compose only) |
 | `NGINX_HTTPS_PORT` | `443` | Nginx HTTPS port (Docker Compose only) |
-| `DEFAULT_RPM` | `60` | Reserved; currently inactive |
-| `DEFAULT_TPM` | `100000` | Reserved; currently inactive |
 
 ---
 
@@ -179,21 +170,29 @@ Try Xin API Admin Dashboard at [http://api.gripai.cn/](http://api.gripai.cn/)
 
 ## 📸 Screenshots
 
+These screenshots show the current web interface. The dashboard and request logs use sample data.
+
 ### Landing Page
 
-![Landing Page](screenshot/landing.png)
+![Xin API landing page with a console sign-in button and a curl example for /v1/chat/completions](screenshot/landing.png)
 
 ### Dashboard
 
-![Dashboard](screenshot/dashboard.png)
+![Dashboard showing token usage by ordinary input, cache reads, cache writes, and output, alongside the cache hit rate](screenshot/dashboard.png)
+
+### Request log details
+
+Open a request in the usage log to compare its reported token counts with the corresponding charges.
+
+![Request details showing ordinary input, cache reads, and cache writes, with separate unit prices and subtotals for short- and long-duration writes](screenshot/detail.png)
 
 ### Admin Dashboard Features
 
 - **📊 Dashboard**: Overview of requests / success rate / token usage / cost / average time to first token (today, last 7 days, last 30 days), with stacked token usage by ordinary input, cache reads, cache writes, and output. The dashboard also shows the share of input tokens served from cache, request and cost trends, and model, channel, and error rankings
 - **Model catalog** lets users search available models, copy a model ID for API requests, and see which routes are free or billed at each multiplier.
 - **🔑 API Key Management**: Distribute, list, and revoke the current user's API keys
-- **📋 Request Logs**: Filter by time, user, model, channel, status, and log type; inspect billing details for each request
-- **🧾 Billing Logs**: Merged view of consumption / recharge / refund records with pagination and multi-dimensional filters
+- **📋 Request logs** can be filtered by time, log type, user, model, channel, and status. Expand a request to inspect ordinary input, cache reads, cache writes, output, and any reasoning tokens reported by the provider.
+- **🧾 Billing logs** bring charges, top-ups, and refunds into one view. Each charge shows billed usage, effective unit prices, and the final amount. Administrators can register evidence, preview a settlement, and close a case in the reconciliation dialog.
 - **👤 Account & Balance**: View profile and balance; update email/phone and password
 - **👥 User Management** (admin): Create accounts, enable/disable, reset passwords, and recharge users
 - **🔌 Channel Management** (admin): Configure upstream LLM channels with priority and weight, one-click channel health testing, and per-channel model management (create/update/delete, enable/disable, fetch models from upstream)
@@ -207,7 +206,7 @@ Try Xin API Admin Dashboard at [http://api.gripai.cn/](http://api.gripai.cn/)
 
 ### Docker Compose Deployment
 
-For complete deployment configuration, see [build/README.md](build/README.md)
+For the complete deployment configuration, see the [deployment guide](build/README.en.md).
 
 Deployment directory structure:
 
@@ -230,6 +229,7 @@ cd build
 
 # Prepare environment variables (first deployment)
 cp ../.env.example .env
+# Set JWT_SECRET, POSTGRES_PASSWORD, and REDIS_PASSWORD in .env
 
 # Build and start all services
 docker compose up -d --build
@@ -247,7 +247,7 @@ docker compose down
 ### Service Architecture
 
 ```
-User Request → Nginx (80/443)
+User Request → Nginx (HTTP 80)
     ├── /v1/*      → Backend API Service (app:8080)
     ├── /v1beta/*  → Gemini-compatible API (app:8080)
     └── /*         → Frontend Static Files (app:8080, served by the backend)
@@ -259,7 +259,7 @@ Backend Dependencies: PostgreSQL + Redis
 
 | Service | Container Port | Host Port | Description |
 |---------|---------------|-----------|-------------|
-| Nginx | 80/443 | 80/443 | Web Entry (Unified) |
+| Nginx | 80/443 | 80/443 | HTTP by default. Port 443 requires a TLS listener and certificate in Nginx. |
 | Xin-api | 8080 | - | Backend + Frontend Static Files (Internal) |
 | PostgreSQL | 5432 | 127.0.0.1:5432 | Database (loopback only) |
 | Redis | 6379 | 127.0.0.1:6379 | Cache Service (loopback only) |

@@ -70,7 +70,7 @@ docker compose ps          # 四个服务均应为 healthy
 curl http://localhost/     # 返回落地页 HTML
 ```
 
-访问 `http://localhost` 进入 Web 界面，默认管理员账号为 `admin / 12345678`，**登录后请立即修改密码**。
+访问 `http://localhost/login`，使用 `admin` 登录。初始密码可在首次启动前通过 `ADMIN_INIT_PASSWORD` 指定。留空时，网关会生成随机密码，可在 `docker compose logs app` 的首次启动日志中查看。首次登录后须修改密码。
 
 ### 5. 停止
 
@@ -126,7 +126,8 @@ docker compose down        # 停止并删除容器，保留数据卷
 | `GATEWAY_NODE` | 空（取 hostname） | 写入 `request_logs.gateway_node` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `root` / `123456` / `gateway` | 首次启动时由 postgres 镜像初始化 |
 | `REDIS_PASSWORD` / `REDIS_DB` | `123456` / `0` | Redis 密码与库号 |
-| `JWT_SECRET` / `JWT_EXPIRE` | 内置默认 / `24h` | Admin API 签名密钥与有效期 |
+| `JWT_SECRET` / `JWT_EXPIRE` | 必填 / `24h` | Admin API 签名密钥与有效期 |
+| `ADMIN_INIT_PASSWORD` | 随机生成 | 首次创建管理员时使用的密码 |
 | `CB_FAILURE_THRESHOLD` / `CB_RECOVERY_INTERVAL` | `5` / `60s` | 熔断阈值与恢复探测间隔 |
 | `CACHE_CHANNEL_EXPIRE` | `300s` | 渠道缓存池过期时间 |
 | `PROXY_REQUEST_TIMEOUT` | `120s` | 上游首字节（响应头）超时 / 非流式读取总超时 |
